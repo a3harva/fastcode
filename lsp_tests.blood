@@ -1,0 +1,40 @@
+namespace fastcode
+
+test "frame_at waits for a whole frame" {
+    assert frame_at(b"Content-Length: 5\r\n\r\nabc") is .None
+    assert frame_at(b"Content-Len") is .None
+    assert frame_at(b"Content-Length: 5\r\n\r\nabcde") == .Some((21u64, 5u64))
+}
+
+test "take_frames splits back-to-back messages and keeps the rest" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("Content-Length: 7\r\n\r\n{\"a\":1}Content-Length: 13\r\nContent-Type: x\r\n\r\n{\"b\":\"é✓\"}Content-Length: 9\r\n\r\n{\"c\"")
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    take_frames(mut buf, mut out, mut count)
+    assert count == 2
+    assert std.text.from_utf8_lossy(out.view_of()) == "{\"a\":1},{\"b\":\"é✓\"}"
+    assert std.text.from_utf8_lossy(buf.view_of()) == "Content-Length: 9\r\n\r\n{\"c\""
+}
+
+test "a large frame passes whole" {
+    let body = std.text.repeat("x", 100000)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("Content-Length: 100000\r\n\r\n")
+    buf.push_str(body)
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    take_frames(mut buf, mut out, mut count)
+    assert count == 1 && out.len() == 100000 && buf.is_empty()
+}
+
+test "log text before a frame is skipped" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("WARNING: do not run interactively\n2027 INFO Version: 1.5.0\nContent-Length: 7\r\n\r\n{\"a\":1}")
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    take_frames(mut buf, mut out, mut count)
+    assert count == 1
+    assert std.text.from_utf8_lossy(out.view_of()) == "{\"a\":1}"
+    assert buf.is_empty()
+}

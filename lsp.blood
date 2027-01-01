@@ -1,0 +1,223 @@
+namespace fastcode
+
+// The language server bridge. The browser runs the LSP client (CodeMirror's); this side keeps
+// one language server process alive and moves JSON-RPC messages between it and the page.
+//
+// Blood's `std.sys.Process.run` waits for a child and gives it no input, so the server runs
+// under a pseudo-terminal (`pty`), put in raw mode first (`stty raw -echo -iexten`) so every
+// byte passes through unchanged. Messages use LSP's `Content-Length` framing on the pty; the
+// page gets plain JSON arrays.
+
+/// The server is gone, or the page's session is not the current one.
+pub struct LspError {
+    status: u16
+    message: str
+}
+
+/// The one live server, if any (`procs` holds zero or one), and the session the current page
+/// holds.
+pub struct LspHub {
+    procs: Vec<pty.Pty>
+    buf: std.bytes.Bytes
+    sid: u64
+    next_sid: u64
+}
+
+pub fn LspHub.new() -> LspHub { LspHub { procs: std.Vec.new_linear<pty.Pty>(), buf: std.bytes.Bytes.new(), sid: 0, next_sid: 1 } }
+
+@derive(std.Json)
+pub struct LspStarted {
+    sid: u64
+    server: str
+}
+
+/// Which servers to try, best first. basedpyright adds inlay hints, semantic tokens and
+/// import quick fixes on top of Pyright.
+priv const START_SCRIPT: str = r#"
+stty raw -echo -iexten 2>/dev/null
+PATH="$PATH:$HOME/.local/bin"
+# $1 is the preferred server ("" = automatic); then ty, basedpyright, pyright.
+for s in "$1" ty basedpyright-langserver pyright-langserver; do
+    [ -n "$s" ] || continue
+    if command -v "$s" >/dev/null 2>&1; then
+        printf 'READY:%s\n' "$s"
+        # stderr shares the pty with the messages, so logs would corrupt the stream
+        if [ "$s" = ty ]; then exec ty server 2>/dev/null; fi
+        exec "$s" --stdio 2>/dev/null
+    fi
+done
+printf 'READY:none\n'
+exec sleep 1
+"#
+
+/// The language servers fastcode knows how to start.
+pub fn is_known_server(name: str) -> bool {
+    name == "ty" || name == "basedpyright-langserver" || name == "pyright-langserver"
+}
+
+/// Stops the running server, if any.
+pub fn lsp_stop(mut h: LspHub) needs { pty.PtySys, std.os.Libc } {
+    while (try std.Vec.pop_linear<pty.Pty>(mut h.procs)).ok() is .Some(p) {
+        let _ = pty.Pty.kill_and_close(move p)
+    }
+    h.buf.clear()
+    h.sid = 0
+}
+
+/// Starts a fresh server for the page (stopping any earlier one) and returns its session id.
+pub fn lsp_start(mut h: LspHub, root: str, prefer: str) -> LspStarted needs { pty.PtySys, std.os.Libc } fails { LspError } {
+    lsp_stop(mut h)
+    let opts = pty.SpawnOptions { cwd: root.clone(), size: pty.WinSize.new(50u16, 500u16) }
+    let wanted = if is_known_server(prefer) { prefer.clone() } else { "" }
+    let p = pty.Pty.spawn("/bin/sh", ["-c", START_SCRIPT, "sh", wanted], opts) catch {
+        std.sys.IoError { kind, path } => fail LspError { status: 500, message: "cannot start a language server: ${kind} $path" }
+    }
+    let deadline = std.perf.now_ns() + 10 * 1000 * 1000 * 1000
+    let server = ""
+    let ok = true
+    loop {
+        let text = std.text.from_utf8_lossy(h.buf.view_of())
+        if (text.find("READY:") ?? std.u64.MAX) != std.u64.MAX {
+            let at = text.find("READY:") ?? 0
+            let rest: view str = text[at..]
+            let nl = rest.find("\n") ?? std.u64.MAX
+            if nl != std.u64.MAX {
+                let name: view str = text[at + 6..at + nl]
+                server = name.trim()
+                h.buf.consume(at + nl + 1)
+                break
+            }
+        }
+        if std.perf.now_ns() >= deadline || p.is_eof() {
+            ok = false
+            break
+        }
+        let _ = p.read_within(mut h.buf, std.time.millis(100i64)) catch { std.sys.IoError { .. } => 0u64 }
+    }
+    if !ok || server == "none" {
+        let _ = pty.Pty.kill_and_close(move p)
+        h.buf.clear()
+        let why = if ok { "no Python language server found: install ty with `uv tool install ty` (or basedpyright / pyright)" } else { "the language server did not start" }
+        fail LspError { status: 503, message: why }
+    }
+    std.Vec.push_linear<pty.Pty>(mut h.procs, move p)
+    h.sid = h.next_sid
+    h.next_sid += 1
+    LspStarted { sid: h.sid, server }
+}
+
+/// Finds one complete `Content-Length` frame at the front of `buf`: the header length and
+/// the body length, or `.None` while it is still arriving.
+pub fn frame_at(buf: [u8]) -> Option<(u64, u64)> {
+    let n = buf.len()
+    let i: u64 = 0
+    while i + 3 < n {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            let head = std.text.from_utf8_lossy(buf[0..i])
+            let len: u64 = 0
+            let found = false
+            for line in head.split("\r\n") {
+                let lower = std.text.ascii_lower_str(line)
+                if lower.starts_with("content-length:") {
+                    let v: view str = line[15..]
+                    len = std.num.parse_u64(v.trim()) ?? 0
+                    found = true
+                }
+            }
+            if !found { return .None }
+            if n < i + 4 + len { return .None }
+            return .Some((i + 4, len))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Drops any stray text (a server's log line) in front of the next `Content-Length` header.
+pub fn skip_noise(mut buf: std.bytes.Bytes) {
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    let at = text.find("Content-Length:") ?? {
+        // keep a possible partial header at the end
+        let keep = std.num.min(buf.len(), 15u64)
+        let drop = buf.len() - keep
+        if drop > 0 { buf.consume(drop) }
+        return
+    }
+    if at > 0 { buf.consume(at) }
+}
+
+/// Moves every complete message in `buf` into `out` as JSON array items.
+pub fn take_frames(mut buf: std.bytes.Bytes, mut out: std.bytes.Bytes, mut count: u64) {
+    loop {
+        skip_noise(mut buf)
+        let (head, len) = frame_at(buf.view_of()) ?? break
+        if count > 0 { out.push_byte(44) }
+        out.push_bytes(buf.view_range(head, head + len))
+        count += 1
+        buf.consume(head + len)
+    }
+}
+
+/// Reads whatever the server has sent (waiting up to `wait_ms` for the first bytes) and returns
+/// the complete messages as a JSON array.
+priv fn drain(mut h: LspHub, wait_ms: i64) -> std.bytes.Bytes needs { pty.PtySys, std.os.Libc } fails { LspError } {
+    let eof = false
+    for p in mut h.procs {
+        let _ = p.read_within(mut h.buf, std.time.millis(wait_ms)) catch {
+            std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut { 0u64 } else { fail LspError { status: 410, message: "language server read failed: $kind" } }
+        }
+        let rounds: u64 = 0
+        while rounds < 256 {
+            let got = p.read_within(mut h.buf, std.time.millis(0i64)) catch { std.sys.IoError { .. } => 0u64 }
+            if got == 0 { break }
+            rounds += 1
+        }
+        eof = p.is_eof()
+    }
+    let out = std.bytes.Bytes.with_capacity(h.buf.len() + 2)
+    out.push_byte(91)
+    let count: u64 = 0
+    take_frames(mut h.buf, mut out, mut count)
+    out.push_byte(93)
+    if count == 0 && eof {
+        fail LspError { status: 410, message: "the language server exited" }
+    }
+    out
+}
+
+priv fn check_session(h: LspHub, sid: u64) fails { LspError } {
+    if std.Vec.is_empty_linear<pty.Pty>(h.procs) || h.sid != sid { fail LspError { status: 410, message: "this page's language server session ended" } }
+}
+
+/// Sends one message from the page, then returns any replies already waiting.
+pub fn lsp_send(mut h: LspHub, sid: u64, body: [u8]) -> std.bytes.Bytes needs { pty.PtySys, std.os.Libc } fails { LspError } {
+    check_session(h, sid)?
+    let frame = std.bytes.Bytes.with_capacity(body.len() + 32)
+    frame.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    frame.push_bytes(body)
+    for p in mut h.procs {
+        p.write_all(frame.view_of()) catch {
+            std.sys.IoError { kind, .. } => fail LspError { status: 410, message: "language server write failed: $kind" }
+        }
+    }
+    drain(mut h, 0i64)?
+}
+
+/// Returns the messages the server sent since the last call, waiting up to `wait_ms` (capped,
+/// since the web server answers one request at a time).
+pub fn lsp_recv(mut h: LspHub, sid: u64, wait_ms: u64) -> std.bytes.Bytes needs { pty.PtySys, std.os.Libc } fails { LspError } {
+    check_session(h, sid)?
+    drain(mut h, std.num.min(wait_ms, 20).to_i64())?
+}
+
+/// Consumes the hub when the server shuts down, stopping the language server.
+pub fn lsp_release(move s: std.sync.Shared<std.sync.Mutex<LspHub>>) needs { pty.PtySys, std.os.Libc } {
+    std.sync.Shared.release_mutex_with<LspHub>(move s, |move h: LspHub| {
+        lsp_stop(mut h)
+        let LspHub { procs, buf, sid, next_sid } = h
+        let _ = buf
+        let _ = sid
+        let _ = next_sid
+        std.Vec.drain_with<pty.Pty>(move procs, |move p: pty.Pty| { let _ = pty.Pty.kill_and_close(move p) })
+    })
+}

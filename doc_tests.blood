@@ -1,0 +1,51 @@
+namespace fastcode
+
+priv fn kinds(blocks: Vec<DocBlock>) -> str {
+    let out = ""
+    for b in blocks {
+        out.push(b.kind)
+        out.push(" ")
+    }
+    out
+}
+
+test "top-level blocks keep exact source ranges" {
+    let src = "# Title\n\nSome *text*\nmore\n\n- a\n- b\n  - c\n- d\n\n> q\n> r\n"
+    let blocks = split_blocks(src)
+    assert blocks.len() == 4
+    assert src[blocks[0].s..blocks[0].e] == "# Title"
+    assert src[blocks[1].s..blocks[1].e] == "Some *text*\nmore"
+    assert src[blocks[2].s..blocks[2].e] == "- a\n- b\n  - c\n- d"
+    assert src[blocks[3].s..blocks[3].e] == "> q\n> r"
+    assert blocks[0].html.contains("<h1>Title</h1>")
+    assert blocks[1].html.contains("<em>text</em>")
+}
+
+test "reference definitions become raw blocks and still resolve" {
+    let src = "See [the guide][g].\n\n[g]: https://example.com\n"
+    let blocks = split_blocks(src)
+    assert kinds(blocks) == "md raw "
+    assert src[blocks[1].s..blocks[1].e] == "[g]: https://example.com"
+    assert blocks[0].html.contains("href=\"https://example.com\"")
+}
+
+test "front matter and html blocks stay raw" {
+    let src = "---\ntitle: x\n---\n\n<div>hi</div>\n\ntext\n"
+    let blocks = split_blocks(src)
+    assert kinds(blocks) == "raw raw md "
+    assert src[blocks[0].s..blocks[0].e] == "---\ntitle: x\n---"
+}
+
+test "code fences, tables and rules are single blocks" {
+    let src = "```js\nlet x\n\nlet y\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n"
+    let blocks = split_blocks(src)
+    assert kinds(blocks) == "md md md "
+    assert blocks[1].html.contains("<table>")
+}
+
+test "nested ordered lists and quotes close at depth zero" {
+    let src = "1. one\n   > inner\n2. two\n   1. deep\n\npara\n"
+    let blocks = split_blocks(src)
+    assert kinds(blocks) == "md md "
+    assert src[blocks[1].s..blocks[1].e] == "para"
+}

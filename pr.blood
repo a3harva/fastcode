@@ -1,0 +1,197 @@
+namespace fastcode
+
+/// Why a branch comparison could not be made, in words for the UI.
+pub struct PrError { message: str }
+
+@derive(std.Json)
+pub struct BranchList {
+    current: str
+    branches: Vec<str>
+    locals: u64
+}
+
+@derive(std.Json)
+pub struct PrFile {
+    path: str
+    st: str
+    added: u64
+    deleted: u64
+    binary: bool
+}
+
+@derive(std.Json)
+pub struct PrCommit {
+    id: str
+    summary: str
+    author: str
+    time: i64
+}
+
+/// A pull request's view of the repository: what `head` changed since it left `base`
+/// (`git diff base...head`), with the commits that did it.
+@derive(std.Json)
+pub struct PrInfo {
+    base: str
+    head: str
+    merge_base: str
+    files: Vec<PrFile>
+    commits: Vec<PrCommit>
+}
+
+priv fn open_repo(root: str) -> git.Repo needs { std.sys.Fs } fails { PrError } {
+    let found: Option<git.Repo> = try git.open(root)
+    let .Some(repo) = found else { fail PrError { message: "not a git repository" } }
+    repo
+}
+
+priv fn open_store(repo: git.Repo) -> git.object.Store needs { std.sys.Fs } fails { PrError } {
+    let opened: Option<git.object.Store> = try git.object.Store.open(repo)
+    let .Some(store) = opened else { fail PrError { message: "cannot read the git object store" } }
+    store
+}
+
+/// Local branches first, then remote-tracking ones (`origin/main`), skipping `origin/HEAD`.
+pub fn list_branches(root: str) -> BranchList needs { std.sys.Fs } fails { PrError } {
+    let repo = open_repo(root)?
+    let current_found: Option<Option<str>> = try git.refs.head_branch(repo)
+    let current = (current_found ?? .None) ?? ""
+    let branches: Vec<str> = []
+    let locals: Option<Vec<git.refs.Ref>> = try git.refs.list_refs(repo, "refs/heads/")
+    for r in locals ?? [] {
+        if r.name.starts_with("refs/heads/") {
+            let name: view str = r.name[11..]
+            branches.push(name.to_owned())
+        }
+    }
+    let locals = branches.len()
+    let remotes: Option<Vec<git.refs.Ref>> = try git.refs.list_refs(repo, "refs/remotes/")
+    for r in remotes ?? [] {
+        if r.name.starts_with("refs/remotes/") && !r.name.ends_with("/HEAD") {
+            let name: view str = r.name[13..]
+            branches.push(name.to_owned())
+        }
+    }
+    BranchList { current, branches, locals }
+}
+
+priv fn resolve(repo: git.Repo, mut store: git.object.Store, spec: str) -> git.Oid needs { std.sys.Fs } fails { PrError } {
+    let found: Option<git.Oid> = try git.rev.rev_parse(repo, mut store, spec)
+    if found is .Some(oid) { return oid }
+    // `develop` may only exist as a remote-tracking branch.
+    let remote = "origin/"
+    remote.push(spec)
+    let found2: Option<git.Oid> = try git.rev.rev_parse(repo, mut store, remote)
+    let .Some(oid) = found2 else { fail PrError { message: "no branch or commit named `$spec`" } }
+    oid
+}
+
+priv fn delta_letter(k: git.diff.DeltaKind) -> str {
+    match k {
+        .Added => "A"
+        .Deleted => "D"
+        .Modified | .TypeChanged => "M"
+    }
+}
+
+priv fn blob_or_empty(mut store: git.object.Store, oid: Option<git.Oid>) -> Vec<u8> needs { std.sys.Fs } {
+    let .Some(id) = oid else { return [] }
+    let blob: Option<Vec<u8>> = try store.read_blob(id)
+    blob ?? []
+}
+
+priv fn short_hex(oid: git.Oid) -> str {
+    let hex = oid.to_hex()
+    let short: view str = hex[..8]
+    short.to_owned()
+}
+
+/// The commits on `head` since `merge_base`, newest first, and the files they changed under
+/// the served folder with line counts.
+pub fn compare(root: str, base: str, head: str) -> PrInfo needs { std.sys.Fs } fails { PrError } {
+    let repo = open_repo(root)?
+    let store = open_store(repo)?
+    let head_spec = if head.is_empty() { "HEAD" } else { head }
+    let head_oid = resolve(repo, mut store, head_spec)?
+    let base_oid = resolve(repo, mut store, base)?
+    let mb_found: Option<Option<git.Oid>> = try git.rev.merge_base(mut store, base_oid, head_oid)
+    let .Some(mb) = mb_found ?? .None else { fail PrError { message: "`$base` and `$head_spec` share no history" } }
+    let old_tree: Option<git.Oid> = try store.peel_to_tree(mb)
+    let new_tree: Option<git.Oid> = try store.peel_to_tree(head_oid)
+    if old_tree is .None || new_tree is .None { fail PrError { message: "cannot read the commit trees" } }
+    let options = git.diff.TreeDiffOptions { prefix: repo.prefix.clone() }
+    let deltas: Option<Vec<git.diff.FileDiff>> = try git.diff.diff_trees(mut store, old_tree, new_tree, options)
+    let .Some(changed) = deltas else { fail PrError { message: "cannot diff the two commits" } }
+    let files: Vec<PrFile> = []
+    for d in changed {
+        if !d.path.starts_with(repo.prefix) { continue }
+        let rel: view str = d.path[repo.prefix.len()..]
+        let old = blob_or_empty(mut store, d.old_oid)
+        let new = blob_or_empty(mut store, d.new_oid)
+        let stats = git.diff.diff_blobs(old, new, 0)
+        files.push(PrFile { path: rel.to_owned(), st: delta_letter(d.kind), added: stats.stats.added, deleted: stats.stats.deleted, binary: stats.is_binary })
+    }
+    let walk = git.rev.Walk.new(git.rev.WalkOptions { max_count: 500, ..git.rev.WalkOptions.default() })
+    walk.push(head_oid)
+    walk.hide(mb)
+    let entries: Option<Vec<git.rev.Entry>> = try walk.walk(mut store)
+    let commits: Vec<PrCommit> = []
+    for e in entries ?? [] {
+        commits.push(PrCommit { id: short_hex(e.oid), summary: e.commit.summary.clone(), author: e.commit.author.name.clone(), time: e.commit.author.timestamp })
+    }
+    PrInfo { base: base.clone(), head: head_spec.clone(), merge_base: short_hex(mb), files, commits }
+}
+
+/// One file of the comparison: its version at the merge base against its version on `head`.
+pub fn compare_file(root: str, base: str, head: str, rel: str, context: u64) -> FileDiff
+    needs { std.sys.Fs }
+    fails { PrError } {
+    let repo = open_repo(root)?
+    let store = open_store(repo)?
+    let head_spec = if head.is_empty() { "HEAD" } else { head }
+    let head_oid = resolve(repo, mut store, head_spec)?
+    let base_oid = resolve(repo, mut store, base)?
+    let mb_found: Option<Option<git.Oid>> = try git.rev.merge_base(mut store, base_oid, head_oid)
+    let .Some(mb) = mb_found ?? .None else { fail PrError { message: "`$base` and `$head_spec` share no history" } }
+    let full = repo.prefix.clone()
+    full.push(rel)
+    let old = blob_at(repo, mut store, mb, full)
+    let new = blob_at(repo, mut store, head_oid, full)
+    let st = if old.is_empty() && !new.is_empty() { "A" } else if new.is_empty() && !old.is_empty() { "D" } else { "M" }
+    blob_diff(rel, st, old, new, context)
+}
+
+priv fn blob_at(repo: git.Repo, mut store: git.object.Store, commit: git.Oid, path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let spec = commit.to_hex()
+    spec.push(":")
+    spec.push(path)
+    let found: Option<git.Oid> = try git.rev.rev_parse(repo, mut store, spec)
+    blob_or_empty(mut store, found)
+}
+
+@derive(std.Json)
+pub struct Fetched {
+    ok: bool
+    output: str
+}
+
+/// Runs `git fetch --all --prune` in the served folder so remote branches are current. The
+/// `git` package only reads repositories, so this one network step uses the installed `git`.
+/// Credentials are never prompted for in the browser: HTTPS prompts are off, and a run that
+/// outlives 90 seconds is stopped.
+pub fn fetch_remotes(root: str) -> Fetched needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["env", "GIT_TERMINAL_PROMPT=0", "git", "fetch", "--all", "--prune"])
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.cwd = root.clone()
+    cmd.timeout_ns = 90 * 1000 * 1000 * 1000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let text = output.stderr.clone()
+            text.push(output.stdout)
+            return Fetched { ok: false, output: text.trim() }
+        }
+        std.sys.IoError { path, kind } => return Fetched { ok: false, output: "git fetch failed: ${kind} $path" }
+    }
+    let text = out.stderr.clone()
+    text.push(out.stdout)
+    Fetched { ok: true, output: text.trim() }
+}

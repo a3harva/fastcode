@@ -1,0 +1,217 @@
+namespace fastcode
+
+const USAGE: str = """
+    usage: fastcode [PATH] [--port N] [--no-open]   (--port 0 picks a free port)
+
+    Opens PATH (a folder or a file, default `.`) in a browser editor.
+    Markdown is edited rendered, like a document; other text files as plain text.
+    """
+
+priv struct Args {
+    path: str = "."
+    port: u16 = 0
+    open: bool = true
+    help: bool = false
+}
+
+priv struct BadArgs { message: str }
+
+priv fn parse_args(argv: Vec<str>) -> Args fails { BadArgs } {
+    let a = Args {}
+    let i: u64 = 0
+    let seen_path = false
+    while i < argv.len() {
+        let arg: view str = argv[i]
+        if arg == "-h" || arg == "--help" {
+            a.help = true
+        } else if arg == "--no-open" {
+            a.open = false
+        } else if arg == "--port" || arg == "-p" {
+            i += 1
+            if i >= argv.len() { fail BadArgs { message: "--port needs a number" } }
+            let n = std.num.parse_u64(argv[i]) ?? fail BadArgs { message: "bad port: ${argv[i]}" }
+            if n > 65535 { fail BadArgs { message: "bad port: $n" } }
+            a.port = n.to_u16()
+        } else if arg.starts_with("-") {
+            fail BadArgs { message: "unknown flag: $arg" }
+        } else if seen_path {
+            fail BadArgs { message: "only one PATH is allowed" }
+        } else {
+            a.path = arg.to_owned()
+            seen_path = true
+        }
+        i += 1
+    }
+    a
+}
+
+/// Percent-encodes a relative path for the URL fragment.
+priv fn encode_fragment(p: str) -> str {
+    let out = ""
+    std.url.push_query(mut out, "f", p)
+    let tail: view str = out[2..]
+    tail.to_owned()
+}
+
+priv fn random_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(16)?
+    let out = ""
+    for b in bytes {
+        let hi: u64 = (b >> 4).to_u64()
+        let lo: u64 = (b & 15).to_u64()
+        let h: u8 = std.enc.hex_digit_lower(hi)
+        let l: u8 = std.enc.hex_digit_lower(lo)
+        out.push(std.text.from_utf8_slice([h, l]) ?? "")
+    }
+    out
+}
+
+/// Starts the platform's browser in the background: `$BROWSER`, then `wslview` or `cmd.exe`
+/// under WSL, then `xdg-open` or `open`.
+priv fn open_browser(url: str) needs { std.sys.Process, std.sys.Stdio } {
+    let script = r#"
+        u="$1"
+        {
+            if [ -n "$BROWSER" ]; then $BROWSER "$u"
+            elif [ -n "$WSL_DISTRO_NAME" ] && command -v wslview >/dev/null 2>&1; then wslview "$u"
+            elif [ -n "$WSL_DISTRO_NAME" ] && command -v cmd.exe >/dev/null 2>&1; then (cd /mnt/c 2>/dev/null; cmd.exe /c start "" "$u")
+            elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$u"
+            elif command -v open >/dev/null 2>&1; then open "$u"
+            fi
+        } </dev/null >/dev/null 2>&1 &
+    "#
+    let cmd = std.sys.argv_command(["sh", "-c", script, "sh", url.clone()])
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
+            std.sys.Stdio.eprintln("fastcode: could not start a browser; open the URL above")
+            return
+        }
+    }
+}
+
+priv fn listen_any(preferred: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    if preferred != 0 {
+        return (http.listen(preferred)?, preferred)
+    }
+    let port: u16 = 4848
+    loop {
+        let fd = http.listen(port) catch {
+            std.sys.IoError { .. } if port < 4900 => {
+                port += 1
+                continue
+            }
+            _ => ?
+        }
+        return (fd, port)
+    }
+}
+
+/// Asks the terminal thread to close its shells and return, then waits for it.
+priv fn stop_terminals(port: u16, token: str, move t: Option<std.sys.Thread<u8>>) needs { std.sys.Net } {
+    match move t {
+        .Some(th) => {
+            let addr = std.sys.SocketAddr.parse("127.0.0.1:$port") ?? std.sys.SocketAddr.parse("127.0.0.1:1") ?? { let _ = std.sys.Thread.join(move th); return }
+            let sent = try {
+                let c = std.sys.Net.connect(addr, .None)?
+                let r = try std.sys.Net.send(c, "GET /quit?t=$token HTTP/1.1\r\n\r\n")
+                std.sys.Net.close_quiet(move c)
+                r.is_ok()
+            } catch { std.sys.IoError { .. } => false }
+            let _ = sent
+            let _ = std.sys.Thread.join(move th)
+        }
+        .None => {}
+    }
+}
+
+/// Everything `main` needs to start serving.
+priv struct Setup {
+    root: str
+    token: str
+    port: u16
+    url: str
+}
+
+priv fn prepare(args: Args) -> Setup
+    needs { std.sys.Host }
+    fails { std.sys.IoError, std.os.Errno, NotFound } {
+    let target = std.path.resolve(args.path)?
+    let st = std.sys.Fs.stat(target)?
+    let root = target.clone()
+    let initial = ""
+    if !(st.kind is .Dir) {
+        root = std.path.parent(target)?
+        let name: view str = target[root.len() + 1..]
+        initial = name.to_owned()
+    }
+    let token = random_token()?
+    Setup { root, token, port: args.port, url: initial }
+}
+
+priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("fastcode: $message")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
+        let args = parse_args(std.os.args()) catch {
+            BadArgs { message } => {
+                std.sys.Stdio.eprintln("fastcode: $message")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            }
+        }
+        if args.help {
+            std.sys.Stdio.eprintln(USAGE)
+            return 0
+        }
+        let setup = prepare(args) catch {
+            std.sys.IoError { path, kind } => return report("${kind}: $path")
+            std.os.Errno { .. } => return report("no random bytes for the session token")
+            NotFound { .. } => return report("cannot find the parent folder")
+        }
+        let (listener, port) = listen_any(setup.port) catch {
+            std.sys.IoError { path, kind } => return report("cannot listen: ${kind} $path")
+        }
+        defer { std.sys.Net.close(move listener) ?? () }
+        let url = "http://127.0.0.1:$port/?t=${setup.token}"
+        if !setup.url.is_empty() {
+            url.push("#")
+            url.push(encode_fragment(setup.url))
+        }
+        // Terminals get their own listener and thread (see term.blood), so a keystroke never
+        // queues behind an editor request.
+        let tlisten = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0") ?? return report("bad address"), std.sys.ListenOptions {}) catch {
+            std.sys.IoError { path, kind } => return report("cannot listen for terminals: ${kind} $path")
+        }
+        let tport = std.sys.Net.local_port(tlisten) catch {
+            std.sys.IoError { .. } => { std.sys.Net.close_quiet(move tlisten); return report("no terminal port") }
+        }
+        let _ = try std.os.set_nonblocking(tlisten)
+        let shell = std.sys.Env.var_non_empty("SHELL") ?? "/bin/bash"
+        let tcfg = TermConfig { listener: std.os.into_raw(move tlisten), token: setup.token.clone(), root: setup.root.clone(), shell, http_port: port }
+        let term_thread: Option<std.sys.Thread<u8>> = match std.sys.Thread.spawn(move tcfg, std.sys.Thread.Options { name: Option.Some("fastcode-term") }, { move c => term_serve(c) }) {
+            .Ok(t) => Option.Some(t),
+            .Err(e) => { let std.sys.Thread.SpawnError { .. } = move e; std.sys.Stdio.eprintln("fastcode: no terminal thread; terminals are off"); Option.None }
+        }
+        std.sys.Stdio.eprintln("fastcode: editing ${setup.root}")
+        std.sys.Stdio.eprintln("fastcode: $url  (Ctrl-C to stop)")
+        if args.open { open_browser(url) }
+        // The git packages reach C (directory walking), and only `main` may provide a layer
+        // that does.
+        let served: std.Result<(), str> = provide { App.Editor(setup.root.clone(), setup.token.clone(), tport) } {
+            let options = http.ServeOptions { config: http.Config { max_body: 64 * 1024 * 1024 } }
+            try {
+                http.serve_on(listener, options, { _ => .Continue })?
+                .Ok(())
+            } catch {
+                std.sys.IoError { path, kind } => .Err("${kind}: $path")
+                _ => .Err("route conflict")
+            }
+        }
+        stop_terminals(tport, setup.token, move term_thread)
+        if served is .Err(m) { return report(m) }
+        0
+    }
+}

@@ -1,0 +1,155 @@
+namespace fastcode
+
+/// One changed file under the served folder, in px0's one-letter form: `M` modified, `A` added,
+/// `D` deleted, `U` untracked.
+@derive(std.Json)
+pub struct GitEntry {
+    path: str
+    st: str
+}
+
+@derive(std.Json)
+pub struct GitInfo {
+    repo: bool
+    branch: str
+    entries: Vec<GitEntry>
+}
+
+@derive(std.Json)
+pub struct DiffEdit {
+    op: str
+    a_start: u64
+    a_len: u64
+    b_start: u64
+    b_len: u64
+}
+
+@derive(std.Json)
+pub struct DiffHunk {
+    a_start: u64
+    a_count: u64
+    b_start: u64
+    b_count: u64
+    edits: Vec<DiffEdit>
+}
+
+@derive(std.Json)
+pub struct FileDiff {
+    path: str
+    st: str
+    binary: bool
+    added: u64
+    deleted: u64
+    old_lines: Vec<str>
+    new_lines: Vec<str>
+    hunks: Vec<DiffHunk>
+}
+
+priv fn status_letter(e: git.status.Entry) -> str {
+    if e.worktree is .Untracked { return "U" }
+    if e.worktree is .Ignored { return "" }
+    if e.index is .Deleted || e.worktree is .Deleted { return "D" }
+    if e.index is .Added || e.worktree is .Added { return "A" }
+    if e.index is .Unchanged && e.worktree is .Unchanged && e.conflict is .None { return "" }
+    "M"
+}
+
+/// The branch name from `HEAD`, or a short commit id when detached.
+priv fn branch_name(repo: git.Repo) -> str needs { std.sys.Fs } {
+    let head = std.sys.Fs.read_text(std.path.join(repo.git_dir, "HEAD")) ?? return ""
+    let t = head.trim()
+    if t.starts_with("ref: refs/heads/") {
+        let name: view str = t[16..]
+        return name.to_owned()
+    }
+    if t.len() >= 7 {
+        let short: view str = t[..7]
+        return short.to_owned()
+    }
+    t
+}
+
+/// Git status of every changed file under `root`, with paths relative to `root`.
+pub fn git_info(root: str) -> GitInfo needs { std.sys.Fs } {
+    let none = GitInfo { repo: false, branch: "", entries: [] }
+    // Not a repository, or one we cannot read: the editor simply shows no git state.
+    let found: Option<git.Repo> = try git.open(root)
+    let .Some(repo) = found else { return none }
+    if repo.bare { return none }
+    let options = git.status.Options { recurse_untracked_dirs: true, ..git.status.Options.default() }
+    let listed: Option<Vec<git.status.Entry>> = try git.status.status(repo, options)
+    let .Some(all) = listed else { return GitInfo { repo: true, branch: branch_name(repo), entries: [] } }
+    let entries: Vec<GitEntry> = []
+    for e in all {
+        if !e.path.starts_with(repo.prefix) { continue }
+        let st = status_letter(e)
+        if st.is_empty() { continue }
+        let rel: view str = e.path[repo.prefix.len()..]
+        entries.push(GitEntry { path: rel.to_owned(), st })
+    }
+    GitInfo { repo: true, branch: branch_name(repo), entries }
+}
+
+/// An edit run's kind: inserts keep no old lines and deletes keep no new ones.
+priv fn op_name(a_len: u64, b_len: u64) -> str {
+    if a_len == 0 { "ins" } else if b_len == 0 { "del" } else { "eq" }
+}
+
+/// The file at `HEAD`, or nothing for a file that is new or outside any commit.
+priv fn head_bytes(repo: git.Repo, repo_path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let opened: Option<git.object.Store> = try git.object.Store.open(repo)
+    let .Some(store) = opened else { return [] }
+    let spec = "HEAD:"
+    spec.push(repo_path)
+    let found: Option<git.Oid> = try git.rev.rev_parse(repo, mut store, spec)
+    let .Some(oid) = found else { return [] }
+    let blob: Option<Vec<u8>> = try store.read_blob(oid)
+    blob ?? []
+}
+
+/// The working file against `HEAD`, with both sides highlighted line by line.
+pub fn file_diff(root: str, rel: str, context: u64) -> FileDiff
+    needs { std.sys.Fs }
+    fails { BadPath, std.sys.IoError } {
+    let full = safe_join(root, rel)?
+    let found: Option<git.Repo> = try git.open(root)
+    let .Some(repo) = found else { fail BadPath { path: rel.clone() } }
+    let repo_path = repo.prefix.clone()
+    repo_path.push(rel)
+    let old = head_bytes(repo, repo_path)
+    let new: Vec<u8> = std.sys.Fs.read(full) catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => []
+        e => fail e
+    }
+    let st = if old.is_empty() && !new.is_empty() { "A" } else if new.is_empty() && !old.is_empty() { "D" } else { "M" }
+    blob_diff(rel, st, old, new, context)
+}
+
+/// Line diff of two versions of `rel`, with both sides highlighted line by line.
+pub fn blob_diff(rel: str, st: str, old: [u8], new: [u8], context: u64) -> FileDiff {
+    let d = git.diff.diff_blobs(old, new, context)
+    let hunks: Vec<DiffHunk> = []
+    for h in d.hunks {
+        let edits: Vec<DiffEdit> = []
+        for e in h.edits {
+            edits.push(DiffEdit { op: op_name(e.a_len, e.b_len), a_start: e.a_start, a_len: e.a_len, b_start: e.b_start, b_len: e.b_len })
+        }
+        hunks.push(DiffHunk { a_start: h.a_start, a_count: h.a_count, b_start: h.b_start, b_count: h.b_count, edits })
+    }
+    let old_lines: Vec<str> = []
+    let new_lines: Vec<str> = []
+    if !d.is_binary {
+        old_lines = highlight_lines(rel, std.text.from_utf8_lossy(old))
+        new_lines = highlight_lines(rel, std.text.from_utf8_lossy(new))
+    }
+    FileDiff {
+        path: rel.clone(),
+        st: st.clone(),
+        binary: d.is_binary,
+        added: d.stats.added,
+        deleted: d.stats.deleted,
+        old_lines,
+        new_lines,
+        hunks,
+    }
+}

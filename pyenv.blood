@@ -1,0 +1,198 @@
+namespace fastcode
+
+// Python environments and formatting for the language server features.
+//
+// Environments are found the way VS Code's Python extension looks for them: `$VIRTUAL_ENV`,
+// then `.venv`/`venv`/`env` folders in the project (and its parents), Poetry, Pipenv and
+// pyenv's `.python-version`, conda environments, uv's managed Pythons, and the `python3` on
+// PATH. Each is checked by running it, so a broken venv is not offered.
+
+@derive(std.Json)
+pub struct PyEnv {
+    /// The interpreter path.
+    path: str
+    /// `3.12.3`.
+    version: str
+    /// `venv`, `poetry`, `pipenv`, `pyenv`, `conda`, `uv`, `global`.
+    kind: str
+    /// A short label such as `.venv` or `base`.
+    name: str
+    /// The environment's prefix (`sys.prefix`).
+    prefix: str
+}
+
+@derive(std.Json)
+pub struct PyEnvs {
+    envs: Vec<PyEnv>
+    /// The index of the one VS Code would pick first, if any.
+    recommended: u64
+}
+
+@derive(std.Json)
+pub struct Formatted {
+    ok: bool
+    text: str
+    tool: str
+    message: str
+}
+
+/// Prints `kind<TAB>name<TAB>path` for every candidate, best first; the caller runs each.
+priv const FIND_SCRIPT: str = r#"
+root="$1"
+seen=""
+emit() {  # kind name path
+    [ -x "$3" ] || return 0
+    real=$(readlink -f "$3" 2>/dev/null || echo "$3")
+    case " $seen " in *" $3 "*) return 0;; esac
+    seen="$seen $3"
+    printf '%s\t%s\t%s\n' "$1" "$2" "$3"
+}
+[ -n "$VIRTUAL_ENV" ] && emit venv "$(basename "$VIRTUAL_ENV")" "$VIRTUAL_ENV/bin/python"
+d="$root"
+while [ -n "$d" ]; do
+    for v in .venv venv env .env virtualenv; do
+        [ -f "$d/$v/pyvenv.cfg" ] && emit venv "$v" "$d/$v/bin/python"
+    done
+    [ "$d" = "/" ] && break
+    [ -d "$d/.git" ] && break
+    d=$(dirname "$d")
+done
+if [ -f "$root/poetry.lock" ] || grep -qs '^\[tool.poetry\]' "$root/pyproject.toml"; then
+    if command -v poetry >/dev/null 2>&1; then
+        p=$(cd "$root" && timeout 8 poetry env info -p 2>/dev/null)
+        [ -n "$p" ] && emit poetry "$(basename "$p")" "$p/bin/python"
+    fi
+fi
+if [ -f "$root/Pipfile" ] && command -v pipenv >/dev/null 2>&1; then
+    p=$(cd "$root" && timeout 8 pipenv --venv 2>/dev/null)
+    [ -n "$p" ] && emit pipenv "$(basename "$p")" "$p/bin/python"
+fi
+pyenv_root="${PYENV_ROOT:-$HOME/.pyenv}"
+if [ -f "$root/.python-version" ] && [ -d "$pyenv_root/versions" ]; then
+    v=$(head -n1 "$root/.python-version" | tr -d '[:space:]')
+    emit pyenv "$v" "$pyenv_root/versions/$v/bin/python"
+fi
+[ -n "$CONDA_PREFIX" ] && emit conda "$(basename "$CONDA_PREFIX")" "$CONDA_PREFIX/bin/python"
+for base in "$HOME/miniconda3" "$HOME/anaconda3" "$HOME/miniforge3" "$HOME/mambaforge" "$HOME/.conda" /opt/conda; do
+    [ -x "$base/bin/python" ] && emit conda base "$base/bin/python"
+    for e in "$base"/envs/*; do [ -x "$e/bin/python" ] && emit conda "$(basename "$e")" "$e/bin/python"; done
+done
+if [ -d "$pyenv_root/versions" ]; then
+    for e in "$pyenv_root"/versions/*; do [ -x "$e/bin/python" ] && emit pyenv "$(basename "$e")" "$e/bin/python"; done
+fi
+for e in "$HOME"/.local/share/uv/python/*; do [ -x "$e/bin/python3" ] && emit uv "$(basename "$e" | cut -d- -f2)" "$e/bin/python3"; done
+for n in python3 python; do
+    p=$(command -v "$n" 2>/dev/null) && emit global "$n" "$p"
+done
+for p in /usr/bin/python3 /usr/local/bin/python3; do emit global python3 "$p"; done
+"#
+
+/// Asks each candidate for its version and prefix in one go, dropping ones that fail.
+priv const PROBE_SCRIPT: str = r#"
+while IFS="$(printf '\t')" read -r kind name path; do
+    out=$(timeout 5 "$path" -c 'import sys,platform;print(platform.python_version());print(sys.prefix)' 2>/dev/null) || continue
+    ver=$(printf '%s\n' "$out" | sed -n 1p)
+    pre=$(printf '%s\n' "$out" | sed -n 2p)
+    printf '%s\t%s\t%s\t%s\t%s\n' "$kind" "$name" "$path" "$ver" "$pre"
+done
+"#
+
+/// Every working Python for `root`, best first.
+pub fn find_envs(root: str) -> PyEnvs needs { std.sys.Process } {
+    let full = "{\n"
+    full.push(FIND_SCRIPT)
+    full.push("\n} | {\n")
+    full.push(PROBE_SCRIPT)
+    full.push("\n}\n")
+    let cmd = std.sys.argv_command(["sh", "-c", full, "sh", root.clone()])
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.timeout_ns = 40 * 1000 * 1000 * 1000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => output
+        std.sys.IoError { .. } => return PyEnvs { envs: [], recommended: 0 }
+    }
+    parse_envs(out.stdout)
+}
+
+/// Parses the probe's `kind name path version prefix` lines.
+pub fn parse_envs(text: str) -> PyEnvs {
+    let envs: Vec<PyEnv> = []
+    let prefixes: Vec<str> = []
+    for line in text.split("\n") {
+        let parts: Vec<str> = []
+        for p in line.split("\t") { parts.push(p.clone()) }
+        if parts.len() < 5 || parts[3].is_empty() { continue }
+        // Two paths to one environment (a symlinked `python`) show once.
+        if prefixes.contains(parts[4]) && parts[0] == "global" { continue }
+        prefixes.push(parts[4].clone())
+        envs.push(PyEnv { kind: parts[0].clone(), name: parts[1].clone(), path: parts[2].clone(), version: parts[3].clone(), prefix: parts[4].clone() })
+    }
+    PyEnvs { envs, recommended: 0 }
+}
+
+/// Formats Python `text` with ruff or black, whichever the chosen environment (or PATH) has.
+/// `python` is the interpreter the page picked, so its `ruff`/`black` win over global ones.
+/// Formats Python source with ruff or black; with `imports`, only sorts the imports (ruff's
+/// isort rules, `I`), which is how fastcode organizes imports for servers that can't.
+pub fn format_python(root: str, python: str, path: str, text: [u8], imports: bool) -> Formatted needs { std.sys.Process, std.sys.Fs } {
+    // The text goes through a temp file: `Process.run` gives the child no stdin.
+    let tmp = std.path.join(root, ".fastcode-format.tmp.py")
+    std.sys.Fs.write(tmp, text.to_vec()) catch {
+        std.sys.IoError { kind, .. } => return Formatted { ok: false, text: "", tool: "", message: "cannot write a temp file: $kind" }
+    }
+    let script = r#"
+        py="$1"; tmp="$2"; name="$3"; mode="$4"
+        PATH="$PATH:$HOME/.local/bin"
+        bin=""
+        [ -n "$py" ] && bin=$(dirname "$py")
+        if [ "$mode" = imports ]; then
+            if [ -n "$bin" ] && [ -x "$bin/ruff" ]; then tool="$bin/ruff"
+            elif command -v ruff >/dev/null 2>&1; then tool=ruff
+            else echo "NORUFF"; exit 3; fi
+            echo "TOOL:ruff"
+            exec $tool check --select I --fix --exit-zero --quiet --stdin-filename "$name" - < "$tmp"
+        fi
+        if [ -n "$bin" ] && [ -x "$bin/ruff" ]; then tool="$bin/ruff"; kind=ruff
+        elif command -v ruff >/dev/null 2>&1; then tool=ruff; kind=ruff
+        elif [ -n "$bin" ] && [ -x "$bin/black" ]; then tool="$bin/black"; kind=black
+        elif command -v black >/dev/null 2>&1; then tool=black; kind=black
+        elif [ -n "$py" ] && "$py" -c 'import black' 2>/dev/null; then tool="$py -m black"; kind=black
+        else echo "NOTOOL"; exit 3; fi
+        echo "TOOL:$kind"
+        if [ "$kind" = ruff ]; then $tool format --stdin-filename "$name" - < "$tmp"
+        else $tool --quiet --stdin-filename "$name" - < "$tmp"; fi
+    "#
+    let cmd = std.sys.argv_command(["sh", "-c", script, "sh", python.clone(), tmp.clone(), path.clone(), if imports { "imports" } else { "format" }])
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.cwd = root.clone()
+    cmd.timeout_ns = 30 * 1000 * 1000 * 1000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let _ = try std.sys.Fs.remove(tmp)
+            if output.stdout.starts_with("NORUFF") {
+                return Formatted { ok: false, text: "", tool: "", message: "Organizing imports needs ruff: `uv tool install ruff`, or `pip install ruff` in your environment." }
+            }
+            if output.stdout.starts_with("NOTOOL") {
+                return Formatted { ok: false, text: "", tool: "", message: "No formatter found. Install one: `pip install ruff` in your environment, or `uv tool install ruff`." }
+            }
+            let msg = output.stderr.trim()
+            return Formatted { ok: false, text: "", tool: "", message: if msg.is_empty() { "the formatter failed" } else { msg } }
+        }
+        std.sys.IoError { kind, .. } => {
+            let _ = try std.sys.Fs.remove(tmp)
+            return Formatted { ok: false, text: "", tool: "", message: "cannot run a formatter: $kind" }
+        }
+    }
+    let _ = try std.sys.Fs.remove(tmp)
+    let nl = out.stdout.find("\n") ?? 0
+    let first: view str = out.stdout[0..nl]
+    let tool: view str = if first.starts_with("TOOL:") { first[5..] } else { "" }
+    let body: view str = out.stdout[std.num.min(nl + 1, out.stdout.len())..]
+    Formatted { ok: true, text: body.to_owned(), tool: tool.to_owned(), message: "" }
+}
+
+test "parse_envs keeps working interpreters in order and drops duplicates" {
+    let e = parse_envs("venv\t.venv\t/p/.venv/bin/python\t3.12.3\t/p/.venv\nglobal\tpython3\t/usr/bin/python3\t3.12.3\t/usr\nglobal\tpython\t/bin/python3\t3.12.3\t/usr\nbad\tx\t/x\t\t\n")
+    assert e.envs.len() == 2
+    assert e.envs[0].kind == "venv" && e.envs[0].version == "3.12.3" && e.envs[1].path == "/usr/bin/python3"
+}

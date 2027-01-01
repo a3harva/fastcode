@@ -1,0 +1,120 @@
+# fastcode
+
+A local file editor written in [Blood](https://github.com/anomalyco/blood), styled after [px0](https://github.com/px0-ai/px0).
+Run `fastcode .` and a browser tab opens on the folder.
+
+- **Markdown** is edited rendered, like a document. Blocks you don't touch are written back
+  byte for byte; only edited blocks are turned back into Markdown.
+- **Code** opens in a CodeMirror 6 editor: syntax highlighting for 40+ languages, folding
+  (gutter arrows, Ctrl+Shift+[ / ], Ctrl+K Ctrl+0 / Ctrl+K Ctrl+J for all), bracket matching,
+  multiple cursors. Just click and type, as in VS Code: there is no edit mode, and changes save
+  themselves (see Saving below).
+- **Python** gets VS Code's language features through [ty](https://github.com/astral-sh/ty)
+  (Astral's Rust type checker; basedpyright or pyright as a fallback), which fastcode starts
+  and talks to itself. **Setup and usage: [docs/python.md](docs/python.md).**
+  - go to definition (F12, Ctrl+click), into other files and installed packages (opened
+    read-only), with Alt+← / Alt+→ back and forward
+  - find all references (Shift+F12), outline and breadcrumbs (Ctrl+Shift+O), project symbols (Ctrl+T)
+  - hover types and docstrings, signature help, highlights of the symbol under the cursor,
+    inlay type hints (toggle in the language server menu)
+  - errors and warnings as squiggles, a Problems panel (Ctrl+Shift+M), F8 for the next one
+  - autocomplete with auto-imports (Ctrl+Space), rename across files (F2, Shift+Enter to
+    preview), quick fixes (Ctrl+.), organize imports (Shift+Alt+O)
+  - formatting with ruff or black (Shift+Alt+F), optional format on save
+  - Python environments found the way VS Code finds them: `$VIRTUAL_ENV`, `.venv`/`venv`,
+    Poetry, Pipenv, pyenv, conda, uv, system Python. The status bar shows the interpreter;
+    click it to switch.
+- **Search in files** (Ctrl+Shift+F) across the project.
+- **Git**: the tree marks changed files (`M`, `A`, `D`, `U`), the gutter marks changed lines,
+  and **Diff** (Ctrl+D) shows the file against `HEAD`, side by side or unified (Blood's `git` package).
+- **PR view** (the PR button, or Ctrl+Shift+R): every file your branch changed since it left a
+  base branch such as `develop` (`git diff develop...HEAD`), stacked for skimming, with the
+  commits, line counts, and Viewed checkboxes that remember what you've read. Branches are
+  picked from a search box (fuzzy, or type any ref), and **Fetch** (top right) runs
+  `git fetch --all --prune` so remote branches are current. J/K step between
+  files, `[`/`]` between hunks, V marks the current file viewed.
+- **Files**: New file (the + button), and **Delete** from the right-click menu in the tree or
+  the Del key on the selected file or folder. Deleted files go to the system Trash
+  (`~/.local/share/Trash`, the same one your file manager uses), so they can be restored.
+- **Terminal** (Ctrl+`, or Terminal in the status bar; Ctrl+Shift+` for another): your `$SHELL`
+  in xterm.js (WebGL), talking over a WebSocket straight to the shell's pty on a dedicated
+  thread, not through the editor's HTTP server. Shells survive a page reload and reattach with
+  their scrollback. Keystroke round trip measured at about 0.4 ms median, 1.7 ms p99.
+- **CSV/TSV** open as an editable grid. Images, PDFs, audio and video open in a viewer.
+
+```
+fastcode [PATH] [--port N] [--no-open]
+```
+
+## Saving
+
+Autosave is on by default and works like VS Code's `"files.autoSave": "afterDelay"`: a file is
+saved 1 second after you stop typing, and straight away when you switch tabs, switch to another
+window, or close the page. The tab dot and the status bar show Edited, Saving… and Saved. Click
+**Autosave** in the status bar to turn it off; then Ctrl+S saves, and the browser warns before
+closing with unsaved changes. If the file changed on disk meanwhile, nothing is overwritten: a
+banner offers Reload or Keep mine.
+
+## Keys
+
+| Keys | Action |
+|---|---|
+| Ctrl+P | Go to file |
+| Ctrl+F / Ctrl+G | Find in file / go to line |
+| Ctrl+E | Back to the code editor from a preview or diff |
+| Right-click, Del | File menu in the tree; move the selected file or folder to the Trash |
+| Ctrl+S | Save now (also runs format on save, if on) |
+| Ctrl+D | Diff against HEAD |
+| Alt+M | Markdown preview / source |
+| Alt+Z, Alt+W | Wrap, close tab |
+| Alt+← / Alt+→ | Back / forward after a jump when the cursor is in code and there is jump history; otherwise previous / next tab |
+| `[` `]` | Previous / next hunk in a diff |
+| Ctrl+Shift+R | PR view on/off |
+| F12 / Ctrl+click, Shift+F12 | Go to definition, find references (Python) |
+| Ctrl+Shift+O, Ctrl+P then `#` | Symbol in file, symbol in project (Ctrl+T too, where the browser allows it) |
+| F2, Ctrl+., Ctrl+Space | Rename, quick fix, autocomplete |
+| Shift+Alt+F, Shift+Alt+O | Format, organize imports |
+| Ctrl+Shift+M, F8 | Problems panel, next problem |
+| Ctrl+Shift+F | Search in files |
+| Ctrl+Shift+[ / ] | Fold / unfold |
+| J / K, V | PR view: next / previous file, mark viewed |
+
+## Layout
+
+| File | Contents |
+|---|---|
+| `main.blood` | Command line, port, browser launch |
+| `server.blood` | HTTP routes (`http` package), file access, session token |
+| `doc.blood` | Splits Markdown into top-level blocks with exact byte ranges (`md` package) |
+| `highlight.blood` | Per-line highlighting into px0's token classes (`syntax` package) |
+| `gitview.blood` | Status and file diffs against `HEAD` (`git` package) |
+| `pr.blood` | Branch list, merge base, and branch-against-base diffs for the PR view |
+| `term.blood` | The terminal server: one epoll loop on its own thread, WebSocket ↔ pty, flow control |
+| `web/src/term.js` | The terminal UI (xterm.js), bundled to `ui/term.bundle.js` and loaded on first use |
+| `lsp.blood` | Starts the Python language server (ty, basedpyright or pyright) under a pty and relays its messages |
+| `pyenv.blood` | Finds Python environments; runs ruff or black |
+| `web/src/editor.js` | The code editor (CodeMirror 6 + its LSP client), bundled to `ui/editor.bundle.js` |
+| `ui/index.html` | The whole browser UI |
+| `assets.blood` | Generated from `ui/index.html` and the editor bundle by `tools/embed.sh` |
+
+## Build and test
+
+```
+./build.sh            # bundle the editor (if web/node_modules exists), embed the UI, build ./fastcode
+./build.sh install    # also copy it to ~/.local/bin
+blood test            # Blood unit tests
+tests/e2e/run.sh      # browser tests (Node + headless Chromium)
+tests/e2e/lsp-run.sh [ty|basedpyright-langserver|pyright-langserver]
+                      # Python language feature tests (also needs uv, the server, ruff)
+(cd web && npm install)   # only to change the editor bundle
+```
+
+Python features need a language server (`uv tool install ty`, or basedpyright / pyright);
+formatting needs `ruff` or `black`, and organize imports with ty needs `ruff`. See [docs/python.md](docs/python.md).
+
+The server listens on 127.0.0.1 only, every API call needs the random token printed in the
+URL, and paths can't leave the folder you opened.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The look and colour themes follow [px0](https://github.com/px0-ai/px0) (MIT, Copyright (c) 2026 Arpit Bhayani).

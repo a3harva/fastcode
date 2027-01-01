@@ -1,0 +1,157 @@
+namespace fastcode
+
+/// One top-level piece of a Markdown file: its exact byte range in the source, whether it is
+/// rendered Markdown (`"md"`) or kept as raw source (`"raw"`: HTML blocks, front matter, link
+/// reference definitions), and its rendered HTML.
+@derive(std.Json, Eq, Show)
+pub struct DocBlock {
+    s: u64
+    e: u64
+    kind: str
+    html: str
+}
+
+pub fn md_options() -> md.Options {
+    md.Options { flavor: .Gfm, unsafe_html: false, heading_ids: false }
+}
+
+/// Renders a Markdown fragment (used for pasted text and new blocks).
+pub fn render_fragment(src: str) -> str {
+    md.to_html_with(src, md_options())
+}
+
+/// Splits `src` into top-level blocks, renders each one, and keeps every non-blank byte of
+/// the file inside some block so untouched blocks can be written back byte for byte.
+pub fn split_blocks(src: str) -> Vec<DocBlock> {
+    let spans: Vec<DocBlock> = []
+    let body_at = front_matter_end(src)
+    if body_at > 0 {
+        spans.push(DocBlock { s: 0, e: body_at, kind: "raw", html: "" })
+    }
+    let body: view str = src[body_at..]
+    let depth: u64 = 0
+    let cur_s: u64 = 0
+    let cur_e: u64 = 0
+    let cur_raw = false
+    md.parse_events(body, .Gfm) { batch, _ =>
+        for i in 0..batch.events.len() {
+            let sp = batch.sources[i]
+            if depth == 0 {
+                cur_s = sp.start
+                cur_e = sp.end
+                cur_raw = is_raw_block(batch.events[i])
+            }
+            if sp.end > cur_e { cur_e = sp.end }
+            depth = next_depth(depth, batch.events[i])
+            if depth == 0 {
+                let kind = if cur_raw { "raw" } else { "md" }
+                spans.push(DocBlock { s: cur_s + body_at, e: cur_e + body_at, kind, html: "" })
+            }
+        }
+    }
+    let blocks = fill_gaps(src, spans)
+    let defs = reference_defs(src, blocks)
+    for b in mut blocks {
+        if b.kind == "md" {
+            let text: view str = src[b.s..b.e]
+            if defs.is_empty() || !text.contains("[") {
+                b.html = md.to_html_with(text, md_options())
+            } else {
+                let joined = text.to_owned()
+                joined.push("\n\n")
+                joined.push(defs)
+                b.html = md.to_html_with(joined, md_options())
+            }
+        }
+    }
+    blocks
+}
+
+/// Adds a raw block for any non-blank text between parsed blocks. The parser emits nothing
+/// for link reference definitions, so this is where they end up.
+priv fn fill_gaps(src: str, spans: Vec<DocBlock>) -> Vec<DocBlock> {
+    let out: Vec<DocBlock> = []
+    let prev: u64 = 0
+    for b in spans {
+        push_gap(src, prev, b.s, mut out)
+        out.push(b.clone())
+        prev = b.e
+    }
+    push_gap(src, prev, src.len(), mut out)
+    out
+}
+
+priv fn push_gap(src: str, from: u64, to: u64, mut out: Vec<DocBlock>) {
+    if from >= to { return }
+    let s = from
+    while s < to && is_space(src.byte(s)) { s += 1 }
+    let e = to
+    while e > s && is_space(src.byte(e - 1)) { e -= 1 }
+    if e > s {
+        out.push(DocBlock { s, e, kind: "raw", html: "" })
+    }
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '\r' || c == '\t'
+}
+
+/// The source of every gap block (link reference definitions), joined for re-rendering.
+priv fn reference_defs(src: str, blocks: Vec<DocBlock>) -> str {
+    let out = ""
+    for b in blocks {
+        if b.kind == "raw" && b.s > 0 && src.byte(b.s) == '[' {
+            out.push(src[b.s..b.e])
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn is_raw_block(ev: md.Block) -> bool {
+    match ev {
+        .Raw(_) => true
+        _ => false
+    }
+}
+
+priv fn sub_sat(a: u64, b: u64) -> u64 {
+    if b > a { 0 } else { a - b }
+}
+
+/// Nesting depth after `ev`: quotes add their marker count, a list's first item opens the list
+/// and the item, and `EndList` closes the final item of each of `count` lists.
+priv fn next_depth(d: u64, ev: md.Block) -> u64 {
+    match ev {
+        .Quote { count } => d + count
+        .EndQuote { count } => sub_sat(d, count)
+        .Item { position, .. } => if position is .First(_) { d + 2 } else { d + 1 }
+        .EndItem => sub_sat(d, 1)
+        .EndList { count, .. } => sub_sat(d, 2 * count)
+        _ => d
+    }
+}
+
+/// The end of a YAML front matter block (`---` ... `---` or `...` at the top), or 0.
+pub fn front_matter_end(src: str) -> u64 {
+    if !src.starts_with("---\n") && !src.starts_with("---\r\n") { return 0 }
+    let at: u64 = 3
+    while at < src.len() {
+        let nl = src.find_from("\n", at) ?? src.len()
+        let line_start = nl + 1
+        if line_start >= src.len() { return 0 }
+        let line_end = src.find_from("\n", line_start) ?? src.len()
+        let line: view str = src[line_start..line_end]
+        let trimmed = line.trim()
+        if trimmed == "---" || trimmed == "..." {
+            return line_end
+        }
+        at = line_start
+    }
+    0
+}
+
+/// Content hash used to detect edits made on disk while a file is open.
+pub fn content_hash(bytes: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(bytes))
+}

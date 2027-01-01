@@ -1,0 +1,12 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/fastcode
+fastcode
+web/node_modules/
+*.tmp.py

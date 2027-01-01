@@ -1,0 +1,30 @@
+namespace fastcode
+
+test "language comes from the extension, with a generic fallback" {
+    assert lang_for("src/main.rs") == "rs"
+    assert lang_for("app/models.PY") == "py"
+    assert lang_for("cmd/server.go") == "generic"
+    assert lang_for("Dockerfile") == "sh"
+    assert lang_for("notes.md") == ""
+    assert lang_for("Cargo.lock") == "toml"
+}
+
+test "tokens become px0 classes and text is escaped" {
+    let lines = highlight_lines("x.py", "def f():\n    return \"<a>\"  # done\n")
+    assert lines.len() == 3
+    assert lines[0].contains("<i class=\"k\">def</i>")
+    assert lines[1].contains("&lt;a&gt;")
+    assert lines[1].contains("<i class=\"c\"># done</i>")
+    assert lines[2] == ""
+}
+
+test "plain files are escaped without spans" {
+    let lines = highlight_lines("README.md", "a < b\r\nc")
+    assert lines[0] == "a &lt; b"
+    assert lines[1] == "c"
+}
+
+test "block comments carry across lines" {
+    let lines = highlight_lines("a.c", "/* one\ntwo */ int x;")
+    assert lines[1].contains("<i class=\"c\">two */</i>")
+}

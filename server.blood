@@ -1,0 +1,510 @@
+namespace fastcode
+
+/// A path that is not inside the served folder.
+pub struct BadPath { path: str }
+
+/// The file changed on disk since the editor loaded it.
+pub struct Conflict { current: str }
+
+/// A request without the session token.
+@derive(Copy)
+pub struct Forbidden {}
+
+@derive(std.Json)
+pub struct Entry {
+    name: str
+    dir: bool
+}
+
+@derive(std.Json)
+pub struct Listing {
+    path: str
+    entries: Vec<Entry>
+}
+
+@derive(std.Json)
+pub struct Opened {
+    path: str
+    kind: str
+    mime: str
+    size: u64
+    hash: str
+    text: str
+    blocks: Vec<DocBlock>
+    lines: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Highlighted { lines: Vec<str> }
+
+@derive(std.Json)
+pub struct FileList {
+    files: Vec<str>
+    truncated: bool
+}
+
+/// Folders the file finder never descends into.
+priv fn skip_dir(name: str) -> bool {
+    match name {
+        ".git" | "node_modules" | "target" | ".venv" | "venv" | "__pycache__" | ".pytest_cache" | ".mypy_cache"
+            | ".next" | "dist" | "build" | ".cache" | ".blood" | ".idea" | ".gradle" => true
+        _ => false
+    }
+}
+
+const MAX_LISTED: u64 = 50000
+
+/// Every file under `root` (relative paths) for the Ctrl+P finder, skipping build and tool folders.
+pub fn list_files(root: str) -> FileList needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let stack: Vec<str> = [""]
+    let truncated = false
+    while (try stack.pop()).ok() is .Some(rel) {
+        let dir = std.path.join(root, rel)
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        for e in entries {
+            let child = if rel.is_empty() { e.name.clone() } else { std.path.join(rel, e.name) }
+            match e.kind {
+                .Dir => if !skip_dir(e.name) { stack.push(child) }
+                .File => files.push(child)
+                _ => {}
+            }
+        }
+        if files.len() >= MAX_LISTED {
+            truncated = true
+            break
+        }
+    }
+    files.sort()
+    FileList { files, truncated }
+}
+
+@derive(std.Json)
+pub struct Saved { hash: str }
+
+@derive(std.Json)
+pub struct Rendered { html: str }
+
+@derive(std.Json)
+pub struct Blocks { blocks: Vec<DocBlock> }
+
+@derive(std.Json)
+pub struct Info {
+    root: str
+    name: str
+    term_port: u16
+}
+
+priv struct Query {
+    path: str = ""
+    t: str = ""
+    base: str = ""
+    force: bool = false
+    context: u64 = 3
+    base_branch: str = ""
+    head: str = ""
+    sid: u64 = 0
+    wait: u64 = 0
+    python: str = ""
+    q: str = ""
+    server: str = ""
+    mode: str = ""
+}
+
+/// The largest file opened as text; bigger files are shown as binary.
+const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024
+
+pub layer App.Editor(move root: str, move token: str, term_port: u16): http.App needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let hub: std.sync.Shared<std.sync.Mutex<LspHub>> = std.sync.Shared.new_mutex<LspHub>(LspHub.new())
+    defer lsp_release(move hub)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/api/info", 1)?
+        b.add(.Get, "/api/list", 2)?
+        b.add(.Get, "/api/open", 3)?
+        b.add(.Post, "/api/save", 4)?
+        b.add(.Get, "/raw", 5)?
+        b.add(.Post, "/api/render", 6)?
+        b.add(.Post, "/api/new", 7)?
+        b.add(.Post, "/api/blocks", 8)?
+        b.add(.Get, "/api/git", 9)?
+        b.add(.Get, "/api/diff", 10)?
+        b.add(.Post, "/api/highlight", 11)?
+        b.add(.Get, "/api/files", 12)?
+        b.add(.Get, "/api/branches", 13)?
+        b.add(.Get, "/api/pr", 14)?
+        b.add(.Get, "/api/pr/file", 15)?
+        b.add(.Post, "/api/fetch", 16)?
+        b.add(.Post, "/api/lsp/start", 17)?
+        b.add(.Post, "/api/lsp/send", 18)?
+        b.add(.Get, "/api/lsp/recv", 19)?
+        b.add(.Get, "/api/pyenvs", 20)?
+        b.add(.Post, "/api/format", 21)?
+        b.add(.Get, "/api/search", 22)?
+        b.add(.Get, "/api/external", 23)?
+        b.add(.Get, "/editor.js", 24)?
+        b.add(.Post, "/api/delete", 25)?
+        b.add(.Get, "/term.js", 26)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id == 0 {
+            return http.Response.text(200, ui_html())
+                .with_content_type("text/html; charset=utf-8")
+                .with_header("Cache-Control", "no-store")
+        }
+        if req.route_id == 24 {
+            return http.Response.text(200, editor_js())
+                .with_content_type("text/javascript; charset=utf-8")
+                .with_header("Cache-Control", "no-cache")
+        }
+        if req.route_id == 26 {
+            return http.Response.text(200, term_js())
+                .with_content_type("text/javascript; charset=utf-8")
+                .with_header("Cache-Control", "no-cache")
+        }
+        if req.route_id >= 17 && req.route_id <= 19 {
+            return lsp_route(req, root, token, hub)
+        }
+        try {
+            route(req, root, token, term_port)?
+        } catch {
+            BadPath { path } => error_json(400, "bad_path", "not inside the served folder: $path")
+            Forbidden {} => error_json(403, "forbidden", "missing or wrong session token")
+            Conflict { current } => error_json(409, "conflict", current)
+            PrError { message } => error_json(400, "pr", message)
+            std.sys.IoError { path, kind } => error_json(io_status(kind), "io", "${kind}: $path")
+            std.Malformed { at } => error_json(400, "malformed", "malformed input at byte $at")
+        }
+    }
+}
+
+priv fn lsp_route(req: http.Request, root: str, token: str, hub: view std.sync.Shared<std.sync.Mutex<LspHub>>) -> http.Response
+    needs { pty.PtySys, std.os.Libc } {
+    let q = parse_query(req.query())
+    if q.t != token { return error_json(403, "forbidden", "missing or wrong session token") }
+    let body = req.body_bytes()
+    let id = req.route_id
+    let r: Result<http.Response, LspError> = std.sync.Shared.with_mutex(hub, { mut h =>
+        try {
+            match id {
+                17 => http.Response.json(200, lsp_start(mut h, root, q.server)?)
+                18 => json_bytes(lsp_send(mut h, q.sid, body)?)
+                _ => json_bytes(lsp_recv(mut h, q.sid, q.wait)?)
+            }
+        }
+    })
+    match r {
+        .Ok(resp) => resp
+        .Err(e) => error_json(e.status, "lsp", e.message)
+    }
+}
+
+priv fn json_bytes(move b: std.bytes.Bytes) -> http.Response {
+    http.Response.bytes(200, b.into_vec()).with_content_type("application/json").with_header("Cache-Control", "no-store")
+}
+
+priv fn error_json(status: u16, code: str, message: str) -> http.Response {
+    http.Response.error_json(status, code, message)
+}
+
+priv fn io_status(kind: std.sys.IoKind) -> u16 {
+    if kind is .NotFound { 404 } else { 500 }
+}
+
+priv fn route(req: http.Request, root: str, token: str, term_port: u16) -> http.Response
+    needs { std.sys.Fs, std.sys.Process }
+    fails { BadPath, Forbidden, Conflict, PrError, std.sys.IoError, std.Malformed } {
+    let q = parse_query(req.query())
+    if q.t != token { fail Forbidden {} }
+    match req.route_id {
+        1 => http.Response.json(200, Info { root: root.clone(), name: base_name(root), term_port })
+        2 => http.Response.json(200, list_dir(root, q.path)?)
+        3 => http.Response.json(200, open_file(root, q.path)?)
+        4 => http.Response.json(200, save_file(root, q, req.body_bytes())?)
+        5 => raw_file(root, q.path)?
+        6 => http.Response.json(200, Rendered { html: render_fragment(std.text.from_utf8_slice(req.body_bytes())?) })
+        7 => http.Response.json(200, new_file(root, q.path)?)
+        25 => http.Response.json(200, trash_path(root, q.path)?)
+        8 => http.Response.json(200, Blocks { blocks: split_blocks(std.text.from_utf8_slice(req.body_bytes())?) })
+        9 => http.Response.json(200, git_info(root))
+        10 => http.Response.json(200, file_diff(root, q.path, q.context)?)
+        11 => http.Response.json(200, Highlighted { lines: highlight_lines(q.path, std.text.from_utf8_slice(req.body_bytes())?) })
+        12 => http.Response.json(200, list_files(root))
+        13 => http.Response.json(200, list_branches(root)?)
+        14 => http.Response.json(200, compare(root, q.base_branch, q.head)?)
+        15 => http.Response.json(200, compare_file(root, q.base_branch, q.head, q.path, q.context)?)
+        16 => http.Response.json(200, fetch_remotes(root))
+        20 => http.Response.json(200, find_envs(root))
+        21 => http.Response.json(200, format_python(root, q.python, q.path, req.body_bytes(), q.mode == "imports"))
+        22 => http.Response.json(200, search_text(root, q.q))
+        23 => http.Response.json(200, external_file(q.path)?)
+        _ => http.Response.text(404, "not found\n")
+    }
+}
+
+priv fn parse_query(raw: [u8]) -> Query {
+    let q = Query {}
+    let s = std.text.from_utf8_lossy(raw)
+    let at: u64 = 0
+    while (try std.url.next_param(s, mut at)).ok() is .Some(p) {
+        match p.key {
+            "path" => q.path = p.value
+            "t" => q.t = p.value
+            "base" => q.base = p.value
+            "force" => q.force = p.value == "1"
+            "context" => q.context = std.num.parse_u64(p.value) ?? 3
+            "against" => q.base_branch = p.value
+            "head" => q.head = p.value
+            "sid" => q.sid = std.num.parse_u64(p.value) ?? 0
+            "wait" => q.wait = std.num.parse_u64(p.value) ?? 0
+            "python" => q.python = p.value
+            "q" => q.q = p.value
+            "server" => q.server = p.value
+            "mode" => q.mode = p.value
+            _ => {}
+        }
+    }
+    q
+}
+
+priv fn base_name(p: str) -> str {
+    let idx = p.rfind("/") ?? return p.clone()
+    let tail: view str = p[idx + 1..]
+    tail.to_owned()
+}
+
+/// Joins a client path (relative, `/`-separated) onto the root, refusing anything that climbs
+/// out of it.
+pub fn safe_join(root: str, rel: str) -> str fails { BadPath } {
+    if rel.starts_with("/") || rel.contains("\\") || rel.contains("\0") {
+        fail BadPath { path: rel.clone() }
+    }
+    for seg in rel.split("/") {
+        if seg == ".." { fail BadPath { path: rel.clone() } }
+    }
+    if rel.is_empty() || rel == "." { return root.clone() }
+    std.path.normalize(std.path.join(root, rel))
+}
+
+priv fn list_dir(root: str, rel: str) -> Listing needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    let dir = safe_join(root, rel)?
+    let entries: Vec<Entry> = []
+    for e in std.sys.Fs.list(dir)? {
+        if e.name == ".git" || e.name == "." || e.name == ".." { continue }
+        let is_dir = match e.kind {
+            .Dir => true
+            .Symlink => {
+                let full = std.path.join(dir, e.name)
+                let st = std.sys.Fs.stat(full) catch { std.sys.IoError { .. } => continue }
+                st.kind is .Dir
+            }
+            _ => false
+        }
+        entries.push(Entry { name: e.name.clone(), dir: is_dir })
+    }
+    entries.sort_by { a, b => entry_order(a, b) }
+    Listing { path: rel.clone(), entries }
+}
+
+priv fn entry_order(a: Entry, b: Entry) -> Ordering {
+    if a.dir != b.dir {
+        return if a.dir { .Less } else { .Greater }
+    }
+    let la = std.text.ascii_lower_str(a.name)
+    let lb = std.text.ascii_lower_str(b.name)
+    la.cmp(lb)
+}
+
+priv fn lower_ext(path: str) -> str {
+    let ext = std.path.extension(path) ?? return ""
+    std.text.ascii_lower_str(ext)
+}
+
+/// Which editor the browser shows for a file.
+pub fn file_kind(path: str, mime: str, bytes: [u8]) -> str {
+    let ext = lower_ext(path)
+    if mime.starts_with("image/") { return "image" }
+    if mime == "application/pdf" { return "pdf" }
+    if mime.starts_with("audio/") || mime.starts_with("video/") { return "media" }
+    if bytes.len() > MAX_TEXT_BYTES || !looks_like_text(bytes) { return "binary" }
+    match ext {
+        "md" | "markdown" | "mdown" | "mkd" | "mkdn" | "mdx" => "markdown"
+        "csv" | "tsv" => "csv"
+        "html" | "htm" => "html"
+        _ => "text"
+    }
+}
+
+priv fn looks_like_text(bytes: [u8]) -> bool {
+    let n = std.num.min(bytes.len(), 8192)
+    for i in 0..n {
+        if bytes[i] == 0 { return false }
+    }
+    std.bytes.is_valid_utf8(bytes)
+}
+
+priv fn open_file(root: str, rel: str) -> Opened needs { std.sys.Fs } fails { BadPath, std.sys.IoError, std.Malformed } {
+    let full = safe_join(root, rel)?
+    let st = std.sys.Fs.stat(full)?
+    if st.kind is .Dir { fail BadPath { path: rel.clone() } }
+    let mime = std.mime.from_path(full) ?? ""
+    let size = st.len
+    if size > MAX_TEXT_BYTES {
+        let kind = file_kind(full, mime, b"\0")
+        return Opened { path: rel.clone(), kind, mime: mime.clone(), size, hash: "", text: "", blocks: [], lines: [] }
+    }
+    let bytes = std.sys.Fs.read(full)?
+    let kind = file_kind(full, mime, bytes)
+    let hash = content_hash(bytes)
+    let text = if kind == "image" || kind == "pdf" || kind == "media" || kind == "binary" {
+        ""
+    } else {
+        std.text.from_utf8(bytes)?
+    }
+    let blocks = if kind == "markdown" { split_blocks(text) } else { [] }
+    let lines = if text.is_empty() { [] } else { highlight_lines(rel, text) }
+    Opened { path: rel.clone(), kind, mime: mime.clone(), size, hash, text, blocks, lines }
+}
+
+priv fn save_file(root: str, q: Query, body: [u8]) -> Saved
+    needs { std.sys.Fs }
+    fails { BadPath, Conflict, std.sys.IoError } {
+    let full = safe_join(root, q.path)?
+    if !q.force {
+        let current = std.sys.Fs.read(full)?
+        let now = content_hash(current)
+        if now != q.base { fail Conflict { current: now } }
+    }
+    std.sys.Fs.write_atomic(full, body)?
+    Saved { hash: content_hash(body) }
+}
+
+priv fn new_file(root: str, rel: str) -> Saved needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    let full = safe_join(root, rel)?
+    if std.sys.Fs.exists(full)? { fail BadPath { path: rel.clone() } }
+    let parent = std.path.parent(full) ?? root.clone()
+    std.sys.Fs.make_dir_all(parent)?
+    let empty: Vec<u8> = []
+    std.sys.Fs.write(full, empty)?
+    Saved { hash: content_hash(empty) }
+}
+
+@derive(std.Json)
+pub struct Trashed { trashed: str }
+
+/// Moves a file or folder to the user's Trash (the freedesktop layout under
+/// `$XDG_DATA_HOME/Trash`, which desktop file managers can restore from).
+priv fn trash_path(root: str, rel: str) -> Trashed needs { std.sys.Fs, std.sys.Process } fails { BadPath, std.sys.IoError } {
+    let full = safe_join(root, rel)?
+    if full == root || rel == ".git" || rel.starts_with(".git/") { fail BadPath { path: rel.clone() } }
+    if !std.sys.Fs.exists(full)? { fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: rel.clone() } }
+    let script = r#"
+        f="$1"; T="${XDG_DATA_HOME:-$HOME/.local/share}/Trash"
+        mkdir -p "$T/files" "$T/info" || exit 1
+        b=$(basename "$f"); n="$b"; i=2
+        while [ -e "$T/files/$n" ] || [ -e "$T/info/$n.trashinfo" ]; do n="$b.$i"; i=$((i+1)); done
+        printf '[Trash Info]\nPath=%s\nDeletionDate=%s\n' "$f" "$(date +%Y-%m-%dT%H:%M:%S)" > "$T/info/$n.trashinfo"
+        mv -- "$f" "$T/files/$n" || { rm -f "$T/info/$n.trashinfo"; exit 1; }
+        printf '%s' "$T/files/$n"
+    "#
+    let cmd = std.sys.argv_command(["sh", "-c", script, "sh", full.clone()])
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.timeout_ns = 60 * 1000 * 1000 * 1000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: rel.clone() }
+        _ => ?
+    }
+    Trashed { trashed: out.stdout.clone() }
+}
+
+priv fn raw_file(root: str, rel: str) -> http.Response needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    let full = safe_join(root, rel)?
+    let bytes = std.sys.Fs.read(full)?
+    let mime = std.mime.from_path(full) ?? "application/octet-stream"
+    let r = http.Response.bytes(200, move bytes)
+        .with_content_type(mime)
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+    // Files from disk never run scripts in the editor's origin. PDFs are exempt because the
+    // browser's PDF viewer refuses to load inside a sandbox.
+    if mime == "application/pdf" { r } else { r.with_header("Content-Security-Policy", "sandbox") }
+}
+
+@derive(std.Json)
+pub struct Hit {
+    path: str
+    line: u64
+    col: u64
+    text: str
+}
+
+@derive(std.Json)
+pub struct Hits {
+    hits: Vec<Hit>
+    truncated: bool
+}
+
+const MAX_HITS: u64 = 2000
+
+/// Case-insensitive text search over the project's text files (the Ctrl+Shift+F panel).
+pub fn search_text(root: str, q: str) -> Hits needs { std.sys.Fs } {
+    let hits: Vec<Hit> = []
+    if q.is_empty() { return Hits { hits, truncated: false } }
+    let needle = std.text.ascii_lower_str(q)
+    let files = list_files(root)
+    for rel in files.files {
+        let full = std.path.join(root, rel)
+        let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => continue }
+        if bytes.len() > 2 * 1024 * 1024 || !looks_like_text(bytes) { continue }
+        let text = std.text.from_utf8_lossy(bytes)
+        if !std.text.ascii_lower_str(text).contains(needle) { continue }
+        let n: u64 = 0
+        for line in text.split("\n") {
+            n += 1
+            let at = std.text.ascii_lower_str(line).find(needle) ?? continue
+            let preview = if line.len() <= 240 { line.clone() } else { line_at(line, 1, 240) }
+            hits.push(Hit { path: rel.clone(), line: n, col: at + 1, text: preview })
+            if hits.len() >= MAX_HITS { return Hits { hits, truncated: true } }
+        }
+    }
+    Hits { hits, truncated: false }
+}
+
+/// Line `n` (1-based) of `text`, cut to `max` bytes at a character boundary.
+priv fn line_at(text: str, n: u64, max: u64) -> str {
+    let i: u64 = 0
+    for line in text.split("\n") {
+        i += 1
+        if i == n {
+            if line.len() <= max { return line.clone() }
+            let cut = max
+            while cut > 0 && !text_is_boundary(line, cut) { cut -= 1 }
+            return line[0..cut].clone()
+        }
+    }
+    ""
+}
+
+priv fn text_is_boundary(s: str, i: u64) -> bool {
+    i >= s.len() || (s.byte(i) & 192) != 128
+}
+
+/// A Python source outside the project, read-only: where go to definition lands in installed
+/// packages and the type checker's bundled stubs. Only `.py` and `.pyi` files are served.
+priv fn external_file(path: str) -> Opened needs { std.sys.Fs } fails { BadPath, std.sys.IoError, std.Malformed } {
+    let ext = lower_ext(path)
+    if !path.starts_with("/") || path.contains("\0") || (ext != "py" && ext != "pyi") {
+        fail BadPath { path: path.clone() }
+    }
+    for seg in path.split("/") {
+        if seg == ".." { fail BadPath { path: path.clone() } }
+    }
+    let st = std.sys.Fs.stat(path)?
+    if st.kind is .Dir || st.len > MAX_TEXT_BYTES { fail BadPath { path: path.clone() } }
+    let bytes = std.sys.Fs.read(path)?
+    let text = std.text.from_utf8(bytes)?
+    Opened { path: path.clone(), kind: "text", mime: "text/x-python", size: st.len, hash: content_hash(bytes), text, blocks: [], lines: [] }
+}

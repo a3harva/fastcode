@@ -1,0 +1,93 @@
+namespace fastcode
+
+/// Extensions the `syntax` package has no lexer for but that read fine with its generic one
+/// (common keywords, strings, numbers, `//` and `#` comments).
+priv fn is_generic_code(ext: str) -> bool {
+    match ext {
+        "go" | "java" | "rb" | "cs" | "php" | "lua" | "scala" | "dart" | "zig" | "css" | "scss"
+            | "less" | "html" | "htm" | "xml" | "svg" | "vue" | "svelte" | "ex" | "exs" | "hs"
+            | "ml" | "r" | "pl" | "jl" | "nim" | "ini" | "cfg" | "conf" | "gradle" | "groovy"
+            | "proto" | "graphql" | "tf" | "hcl" | "nix" | "ps1" | "bat" | "cmake" | "make" | "mk" => true
+        _ => false
+    }
+}
+
+/// The `syntax` language name for a file path.
+pub fn lang_for(path: str) -> str {
+    let name = std.text.ascii_lower_str(base_name(path))
+    match name {
+        "makefile" | "gnumakefile" => return "generic"
+        "dockerfile" | "containerfile" | ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile" | ".envrc" => return "sh"
+        ".gitignore" | ".gitattributes" | ".dockerignore" | ".env" => return "generic"
+        _ => {}
+    }
+    let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
+    if ext.is_empty() { return "" }
+    if !(syntax.lang_from_name(ext) is .Plain) { return ext }
+    if ext == "lock" { return "toml" }
+    if is_generic_code(ext) { return "generic" }
+    ""
+}
+
+/// px0's token classes (Pygments short names) for each tone.
+priv fn tone_class(t: syntax.Tone) -> str {
+    match t {
+        .Keyword => "k"
+        .StringLit => "s"
+        .Comment => "c"
+        .Number => "m"
+        .Type => "nc"
+        .Function => "nf"
+        .Property => "na"
+        .Parameter => "nv"
+        .Constant => "no"
+        .Operator => "o"
+        .Punctuation => "p"
+        .Addition => "gi"
+        .Deletion => "gd"
+        .Info => "gh"
+        _ => ""
+    }
+}
+
+priv fn push_run(mut out: std.bytes.Bytes, text: view str, class: str) {
+    if text.is_empty() { return }
+    if class.is_empty() {
+        html.escape_text_into(text, mut out)
+        return
+    }
+    out.push_str("<i class=\"")
+    out.push_str(class)
+    out.push_str("\">")
+    html.escape_text_into(text, mut out)
+    out.push_str("</i>")
+}
+
+/// One HTML string per line of `text`, with tokens wrapped in `<i class="k">`-style spans.
+/// The lexer carries state across lines, so block comments and multi-line strings stay coloured.
+pub fn highlight_lines(path: str, text: str) -> Vec<str> {
+    let lang = lang_for(path)
+    let lexer = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    let out: Vec<str> = []
+    for raw in text.split("\n") {
+        let line: view str = if raw.ends_with("\r") { raw[..raw.len() - 1] } else { raw[..] }
+        let h = std.bytes.Bytes.new()
+        if lang.is_empty() || line.len() > 4000 {
+            push_run(mut h, line, "")
+        } else {
+            spans.clear()
+            syntax.lex_line(mut lexer, line, mut spans)
+            let at: u64 = 0
+            for sp in spans {
+                if sp.start < at || sp.end > line.len() || sp.start > sp.end { continue }
+                if sp.start > at { push_run(mut h, line[at..sp.start], "") }
+                push_run(mut h, line[sp.start..sp.end], tone_class(sp.tone))
+                at = sp.end
+            }
+            if at < line.len() { push_run(mut h, line[at..], "") }
+        }
+        out.push(h.to_str() ?? "")
+    }
+    out
+}

@@ -1,0 +1,537 @@
+namespace fastcode
+
+// The integrated terminal. Keystrokes and output must not wait on anything, so terminals do not
+// go through the editor's web server (which answers one request at a time). They get their own
+// WebSocket server on a second localhost port, run on a dedicated OS thread by one epoll loop:
+// a key arriving on the socket is written to the shell's pty in the same wakeup, and output the
+// shell writes is framed and sent the moment the pty becomes readable. No timers, no polling.
+//
+// Wire protocol (one WebSocket per terminal):
+//   page -> server  binary: input bytes for the shell
+//                   text:   "r<cols>x<rows>" resize · "a<n>" n output bytes processed · "k" kill
+//   server -> page  binary: shell output
+//                   text:   "s<id>" session id · "x<code>" the shell exited
+//
+// Flow control (as in VS Code): the server stops reading a shell once more than FLOW_HIGH bytes
+// are sent but not yet acknowledged as drawn, and resumes below FLOW_LOW, so a flood (`yes`,
+// `cat big.log`) can't queue seconds of output in the browser and Ctrl+C stays instant.
+//
+// A closed WebSocket (page reload) leaves its shell running; the page reattaches by session id
+// and gets the last SCROLLBACK bytes replayed.
+
+/// What the terminal thread needs; plain data, so it can cross to the thread.
+pub struct TermConfig {
+    listener: i32
+    token: str
+    root: str
+    shell: str
+    http_port: u16
+}
+
+priv const LISTEN_TOKEN: u64 = 0
+priv const CONN_BASE: u64 = 1099511627776
+priv const READ_CHUNK: u64 = 65536
+priv const READS_PER_WAKE: u64 = 4
+priv const FLOW_HIGH: u64 = 1048576
+priv const FLOW_LOW: u64 = 262144
+priv const SCROLLBACK: u64 = 1048576
+priv const MAX_FRAME: u64 = 8388608
+priv const MAX_SESSIONS: u64 = 64
+priv const MAX_HEAD: u64 = 16384
+
+priv struct Conn {
+    id: u64
+    fd: i32
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    txoff: u64 = 0
+    upgraded: bool = false
+    sess: u64 = 0
+    writing: bool = false
+    closing: bool = false
+    dead: bool = false
+    quit: bool = false
+}
+
+priv struct Sess {
+    id: u64
+    fd: i32
+    conn: u64 = 0
+    scroll: std.bytes.Bytes
+    inq: std.bytes.Bytes
+    unacked: u64 = 0
+    paused: bool = false
+    reg: bool = false
+    regw: bool = false
+    exited: bool = false
+    dead: bool = false
+}
+
+/// A parsed WebSocket upgrade request.
+pub struct Upgrade {
+    ok: bool = false
+    key: str = ""
+    token: str = ""
+    origin: str = ""
+    sid: u64 = 0
+    cols: u16 = 80
+    rows: u16 = 24
+    quit: bool = false
+}
+
+/// Parses the request head `head` (up to, not including, the blank line).
+pub fn parse_upgrade(head: str) -> Upgrade {
+    let u = Upgrade {}
+    let first = true
+    let is_ws = false
+    for line in head.split("\r\n") {
+        if first {
+            first = false
+            if !line.starts_with("GET ") { return u }
+            let rest: view str = line[4..]
+            let sp = rest.find(" ") ?? rest.len()
+            let target: view str = rest[0..sp]
+            let q = target.find("?") ?? target.len()
+            let path: view str = target[0..q]
+            if path == "/quit" { u.quit = true } else if path != "/term" { return u }
+            if q < target.len() {
+                let query: view str = target[q + 1..]
+                let qs = query.to_owned()
+                let at: u64 = 0
+                while (try std.url.next_param(qs, mut at)).ok() is .Some(p) {
+                    match p.key {
+                        "t" => u.token = p.value
+                        "sid" => u.sid = std.num.parse_u64(p.value) ?? 0
+                        "cols" => u.cols = clamp_dim(std.num.parse_u64(p.value) ?? 80)
+                        "rows" => u.rows = clamp_dim(std.num.parse_u64(p.value) ?? 24)
+                        _ => {}
+                    }
+                }
+            }
+            continue
+        }
+        let colon = line.find(":") ?? continue
+        let key: view str = line[0..colon]
+        let name = std.text.ascii_lower_str(key.to_owned())
+        let value: str = line[colon + 1..]
+        let v: str = value.trim()
+        if name == "sec-websocket-key" { u.key = v.clone() }
+        else if name == "origin" { u.origin = v.clone() }
+        else if name == "upgrade" && std.text.ascii_lower_str(v) == "websocket" { is_ws = true }
+    }
+    u.ok = (is_ws && !u.key.is_empty()) || u.quit
+    u
+}
+
+priv fn clamp_dim(n: u64) -> u16 {
+    if n < 2 { 2u16 } else if n > 1000 { 1000u16 } else { n.to_u16() }
+}
+
+/// Whether a page at `origin` may open terminals: only the editor's own page.
+pub fn origin_allowed(origin: str, http_port: u16) -> bool {
+    origin == "http://127.0.0.1:$http_port" || origin == "http://localhost:$http_port"
+}
+
+/// A text control message from the page.
+pub enum Control {
+    Resize { cols: u16, rows: u16 },
+    Ack { n: u64 },
+    Kill,
+    Unknown,
+}
+
+pub fn parse_control(msg: str) -> Control {
+    if msg.starts_with("r") {
+        let body: view str = msg[1..]
+        let x = body.find("x") ?? return Control.Unknown
+        let c = std.num.parse_u64(body[0..x]) ?? return Control.Unknown
+        let r = std.num.parse_u64(body[x + 1..]) ?? return Control.Unknown
+        return Control.Resize { cols: clamp_dim(c), rows: clamp_dim(r) }
+    }
+    if msg.starts_with("a") {
+        let body: view str = msg[1..]
+        return Control.Ack { n: std.num.parse_u64(body) ?? 0 }
+    }
+    if msg == "k" { return Control.Kill }
+    Control.Unknown
+}
+
+// ---------- raw descriptor helpers (the loop owns these fds as plain numbers) ----------
+
+priv fn fd_read(fd: i32, mut into: std.bytes.Bytes, max: u64) -> std.Result<u64, i32> needs { std.os.Libc } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    try { .Ok(into.read_from_fd_upto(f, max)?) } catch { std.os.Errno { code } => .Err(code) }
+}
+
+priv fn sock_send(fd: i32, bytes: [u8]) -> std.Result<u64, i32> needs { std.os.Libc } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    try { .Ok(std.os.send(f, bytes)?) } catch { std.os.Errno { code } => .Err(code) }
+}
+
+priv fn fd_write(fd: i32, bytes: [u8]) -> std.Result<u64, i32> needs { std.os.Libc } {
+    loop {
+        let r: std.Result<u64, i32> = try { .Ok(std.os.Libc.write(fd, bytes)?.to_u64()) } catch { std.os.Errno { code } => .Err(code) }
+        if r is .Err(code) && code == std.os.EINTR { continue }
+        return r
+    }
+}
+
+priv fn fd_close(fd: i32) needs { std.os.Libc } {
+    let _ = try std.os.close(std.os.from_raw(fd))
+}
+
+priv fn interest(read: bool, write: bool) -> std.sys.Interest {
+    if read && write { std.sys.Interest.of(.Readable).with(.Writable) }
+    else if write { std.sys.Interest.of(.Writable) }
+    else { std.sys.Interest.of(.Readable) }
+}
+
+// ---------- the loop ----------
+
+/// Runs the terminal server until the process exits. Returns only if the poller fails.
+pub fn term_serve(cfg: TermConfig) -> u8 needs { std.sys.Poll, std.sys.Net, std.os.Libc, pty.PtySys } {
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return 1 }
+    std.sys.Poll.register(mut poll, cfg.listener, std.sys.Token { raw: LISTEN_TOKEN }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return 2 }
+    let conns: Vec<Conn> = []
+    let sess: Vec<Sess> = []
+    let ptys: Vec<pty.Pty> = std.Vec.new_linear<pty.Pty>()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let chunk = std.bytes.Bytes.with_capacity(READ_CHUNK + 64)
+    let next_id: u64 = 1
+    let quit = false
+    while !quit {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .None) catch { std.sys.IoError { .. } => 0u64 }
+        for ev in events {
+            let tok = ev.token.raw
+            if tok == LISTEN_TOKEN {
+                accept_all(cfg.listener, mut poll, mut conns, mut next_id)
+                continue
+            }
+            if tok >= CONN_BASE {
+                let ci = find_conn(conns, tok - CONN_BASE) ?? continue
+                if ev.readable || ev.hangup || ev.error {
+                    conn_readable(mut conns[ci], cfg, mut poll, mut sess, mut ptys, mut next_id)
+                    if conns[ci].quit { quit = true; break }
+                    // a new or reattached session: replay, and wire up both sides
+                    conn_after_read(ci, mut conns, mut sess, mut poll)
+                }
+                if ev.writable && !conns[ci].dead { flush_conn(mut conns[ci], mut poll) }
+                continue
+            }
+            let si = find_sess(sess, tok) ?? continue
+            if ev.writable { flush_input(mut sess[si], mut poll) }
+            if ev.readable || ev.hangup || ev.error {
+                pump_output(si, mut sess, mut conns, mut chunk, mut poll)
+            }
+        }
+        sweep(mut conns, mut sess, mut ptys, mut poll)
+    }
+    for c in conns { fd_close(c.fd) }
+    std.Vec.drain_with<pty.Pty>(move ptys, |move p: pty.Pty| { let _ = pty.Pty.kill_and_close(move p) })
+    let _ = try std.sys.Poll.close(mut poll)
+    0
+}
+
+priv fn find_conn(conns: Vec<Conn>, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < conns.len() { if conns[i].id == id { return .Some(i) }; i += 1 }
+    .None
+}
+
+priv fn find_sess(sess: Vec<Sess>, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < sess.len() { if sess[i].id == id { return .Some(i) }; i += 1 }
+    .None
+}
+
+priv fn accept_all(listener: i32, mut poll: std.sys.Poller, mut conns: Vec<Conn>, mut next_id: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let l: std.os.Fd = std.os.from_raw(listener)
+    defer { let _ = std.os.into_raw(move l) }
+    loop {
+        let fd = std.sys.Net.accept_nonblocking(l) catch { std.sys.IoError { .. } => return }
+        let raw = std.os.into_raw(move fd)
+        let id = next_id
+        next_id += 1
+        std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: CONN_BASE + id }, std.sys.Interest.of(.Readable)) catch {
+            std.sys.IoError { .. } => { fd_close(raw); continue }
+        }
+        conns.push(Conn { id, fd: raw, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
+    }
+}
+
+priv fn reject(mut c: Conn, status: str) {
+    c.tx.push_str("HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    c.closing = true
+}
+
+priv fn text_frame(mut c: Conn, msg: str) {
+    http.ws_encode_frame_into(mut c.tx, true, 1u8, msg, .None)
+}
+
+/// Reads what the socket has, then either completes the upgrade or handles whole frames.
+priv fn conn_readable(mut c: Conn, cfg: TermConfig, mut poll: std.sys.Poller, mut sess: Vec<Sess>, mut ptys: Vec<pty.Pty>, mut next_id: u64) needs { std.os.Libc, std.sys.Poll, pty.PtySys } {
+    loop {
+        match fd_read(c.fd, mut c.rx, READ_CHUNK) {
+            .Ok(0) => { c.dead = true; return }
+            .Ok(_) => { if c.rx.len() > MAX_FRAME + 64 { break } }
+            .Err(code) => {
+                if code == std.os.EAGAIN { break }
+                if code == std.os.EINTR { continue }
+                c.dead = true
+                return
+            }
+        }
+    }
+    if c.closing { c.rx.clear(); return }
+    if !c.upgraded {
+        let text = std.text.from_utf8_lossy(c.rx.view_of())
+        let end = text.find("\r\n\r\n") ?? {
+            if c.rx.len() > MAX_HEAD { reject(mut c, "431 Request Header Fields Too Large") }
+            return
+        }
+        let head: view str = text[0..end]
+        let u = parse_upgrade(head.to_owned())
+        c.rx.consume(end + 4)
+        if !u.ok { reject(mut c, "400 Bad Request"); return }
+        if u.quit && u.token == cfg.token { c.quit = true; return }
+        if u.token != cfg.token || !origin_allowed(u.origin, cfg.http_port) { reject(mut c, "403 Forbidden"); return }
+        let accept = http.websocket_accept_key(u.key)
+        c.tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+        c.upgraded = true
+        // reattach, or start a shell
+        if u.sid > 0 && find_sess(sess, u.sid) is .Some(si) && !sess[si].dead {
+            c.sess = u.sid
+            let _ = si
+        } else if sess.len() >= MAX_SESSIONS {
+            text_frame(mut c, "x-1")
+            c.closing = true
+            return
+        } else {
+            let id = next_id
+            next_id += 1
+            let env = pty.EnvPolicy.Overlay { set: [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "fastcode")], unset: [] }
+            let opts = pty.SpawnOptions { cwd: cfg.root.clone(), env, size: pty.WinSize.new(u.rows, u.cols) }
+            let p = pty.Pty.spawn(cfg.shell, [], opts) catch {
+                std.sys.IoError { kind, .. } => {
+                    let msg = "\r\nfastcode: cannot start ${cfg.shell}: $kind\r\n"
+                    http.ws_encode_frame_into(mut c.tx, true, 2u8, msg, .None)
+                    text_frame(mut c, "x-1")
+                    c.closing = true
+                    return
+                }
+            }
+            let fd = p.wait_handle().as_raw_fd() ?? -1i32
+            let _ = try std.os.fcntl_nonblocking(fd, true)
+            std.Vec.push_linear<pty.Pty>(mut ptys, move p)
+            sess.push(Sess { id, fd, scroll: std.bytes.Bytes.new(), inq: std.bytes.Bytes.new() })
+            c.sess = id
+        }
+    }
+    // frames
+    loop {
+        match http.ws_decode_frame(c.rx.view_of(), MAX_FRAME) {
+            .Incomplete => break
+            .TooLarge { .. } | .Malformed => { c.dead = true; return }
+            .Frame { frame, consumed } => {
+                c.rx.consume(consumed)
+                let op = frame.opcode
+                if op == 8 {
+                    http.ws_encode_frame_into(mut c.tx, true, 8u8, [], .None)
+                    c.closing = true
+                    return
+                }
+                if op == 9 { http.ws_encode_frame_into(mut c.tx, true, 10u8, frame.payload.view_of(), .None); continue }
+                let si = find_sess(sess, c.sess) ?? continue
+                if op == 2 || op == 0 {
+                    sess[si].inq.push_bytes(frame.payload.view_of())
+                    flush_input(mut sess[si], mut poll)
+                } else if op == 1 {
+                    let msg = std.text.from_utf8_lossy(frame.payload.view_of())
+                    match parse_control(msg) {
+                        .Resize { cols, rows } => { let _ = try pty.Pty.resize(ptys[si], pty.WinSize.new(rows, cols)) }
+                        .Ack { n } => {
+                            let s = sess[si]
+                            sess[si].unacked = if n >= s.unacked { 0 } else { s.unacked - n }
+                            if sess[si].paused && sess[si].unacked < FLOW_LOW {
+                                sess[si].paused = false
+                                sess_interest(mut sess[si], mut poll)
+                            }
+                        }
+                        .Kill => { let _ = try pty.Pty.signal(mut ptys[si], pty.Signal.Hangup) }
+                        .Unknown => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// After a read: finish wiring a freshly attached session (announce it, replay scrollback).
+priv fn conn_after_read(ci: u64, mut conns: Vec<Conn>, mut sess: Vec<Sess>, mut poll: std.sys.Poller) needs { std.os.Libc, std.sys.Poll } {
+    let sid = conns[ci].sess
+    let cid = conns[ci].id
+    if sid != 0 && !conns[ci].dead {
+        if find_sess(sess, sid) is .Some(si) && sess[si].conn != cid {
+            // a newer page took the session: close the old socket
+            let old = sess[si].conn
+            if old != 0 && find_conn(conns, old) is .Some(oi) { conns[oi].closing = true; conns[oi].sess = 0; flush_conn(mut conns[oi], mut poll) }
+            sess[si].conn = cid
+            text_frame(mut conns[ci], "s$sid")
+            if sess[si].scroll.len() > 0 {
+                http.ws_encode_frame_into(mut conns[ci].tx, true, 2u8, sess[si].scroll.view_of(), .None)
+            }
+            sess[si].unacked = sess[si].scroll.len()
+            sess[si].paused = sess[si].unacked > FLOW_HIGH
+            sess_interest(mut sess[si], mut poll)
+        }
+    }
+    if !conns[ci].dead { flush_conn(mut conns[ci], mut poll) }
+}
+
+/// Registers the session's pty for what it currently needs: output (unless paused) and, while
+/// input is queued, writability.
+priv fn sess_interest(mut s: Sess, mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    if s.dead || s.exited { return }
+    let want_r = !s.paused
+    let want_w = s.inq.len() > 0
+    let tok = std.sys.Token { raw: s.id }
+    if !want_r && !want_w {
+        if s.reg { let _ = try std.sys.Poll.deregister(mut poll, s.fd); s.reg = false }
+        return
+    }
+    let i = interest(want_r, want_w)
+    if s.reg {
+        if s.regw != want_w || true { let _ = try std.sys.Poll.modify(mut poll, s.fd, tok, i) }
+    } else {
+        let _ = try std.sys.Poll.register(mut poll, s.fd, tok, i)
+        s.reg = true
+    }
+    s.regw = want_w
+}
+
+/// Writes queued input to the shell; what the pty can't take yet waits for writability.
+priv fn flush_input(mut s: Sess, mut poll: std.sys.Poller) needs { std.os.Libc, std.sys.Poll } {
+    let had_w = s.regw
+    while s.inq.len() > 0 {
+        match fd_write(s.fd, s.inq.view_of()) {
+            .Ok(n) => s.inq.consume(n)
+            .Err(code) => {
+                if code != std.os.EAGAIN { s.inq.clear() }
+                break
+            }
+        }
+    }
+    if had_w != (s.inq.len() > 0) || !s.reg { sess_interest(mut s, mut poll) }
+}
+
+/// Moves the shell's output to its page (and the scrollback) as fast as it comes.
+priv fn pump_output(si: u64, mut sess: Vec<Sess>, mut conns: Vec<Conn>, mut chunk: std.bytes.Bytes, mut poll: std.sys.Poller) needs { std.os.Libc, std.sys.Poll } {
+    let reads: u64 = 0
+    while reads < READS_PER_WAKE && !sess[si].paused {
+        chunk.clear()
+        match fd_read(sess[si].fd, mut chunk, READ_CHUNK) {
+            .Ok(0) => { sess[si].exited = true; break }
+            .Ok(n) => {
+                reads += 1
+                sess[si].scroll.push_bytes(chunk.view_of())
+                if sess[si].scroll.len() > 2 * SCROLLBACK {
+                    let extra = sess[si].scroll.len() - SCROLLBACK
+                    sess[si].scroll.consume(extra)
+                }
+                let cid = sess[si].conn
+                if cid != 0 && find_conn(conns, cid) is .Some(ci) && !conns[ci].closing {
+                    http.ws_encode_frame_into(mut conns[ci].tx, true, 2u8, chunk.view_of(), .None)
+                    flush_conn(mut conns[ci], mut poll)
+                    sess[si].unacked += n
+                    if sess[si].unacked > FLOW_HIGH {
+                        sess[si].paused = true
+                        sess_interest(mut sess[si], mut poll)
+                    }
+                }
+                if n < READ_CHUNK { break }
+            }
+            .Err(code) => {
+                if code == std.os.EAGAIN || code == std.os.EINTR { break }
+                sess[si].exited = true   // EIO: the shell and everything on its tty are gone
+                break
+            }
+        }
+    }
+}
+
+/// Sends as much of the socket's queue as the kernel takes.
+priv fn flush_conn(mut c: Conn, mut poll: std.sys.Poller) needs { std.os.Libc, std.sys.Poll } {
+    while c.txoff < c.tx.len() {
+        match sock_send(c.fd, c.tx.view_range(c.txoff, c.tx.len())) {
+            .Ok(n) => c.txoff += n
+            .Err(code) => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { break }
+                c.dead = true
+                return
+            }
+        }
+    }
+    if c.txoff >= c.tx.len() { c.tx.clear(); c.txoff = 0 }
+    else if c.txoff > 1048576 { c.tx.consume(c.txoff); c.txoff = 0 }
+    let want = c.tx.len() > 0
+    if want != c.writing {
+        let _ = try std.sys.Poll.modify(mut poll, c.fd, std.sys.Token { raw: CONN_BASE + c.id }, interest(true, want))
+        c.writing = want
+    }
+    if c.closing && !want { c.dead = true }
+}
+
+/// Drops closed sockets and ended shells, telling the page how its shell ended.
+priv fn sweep(mut conns: Vec<Conn>, mut sess: Vec<Sess>, mut ptys: Vec<pty.Pty>, mut poll: std.sys.Poller) needs { std.os.Libc, std.sys.Poll, pty.PtySys } {
+    let i: u64 = 0
+    while i < sess.len() {
+        if !sess[i].exited { i += 1; continue }
+        if sess[i].reg { let _ = try std.sys.Poll.deregister(mut poll, sess[i].fd) }
+        let p = std.Vec.swap_remove<pty.Pty>(mut ptys, i) catch { std.NotFound => { i += 1; continue } }
+        let st = pty.Pty.close(move p)
+        let code: i64 = match st {
+            .Exited(c) => c.to_i64()
+            .Signaled(s) => 128 + s.to_i64()
+            .Unknown => -1
+        }
+        let s = sess.swap_remove(i) catch { std.NotFound => break }
+        if s.conn != 0 && find_conn(conns, s.conn) is .Some(ci) {
+            text_frame(mut conns[ci], "x$code")
+            conns[ci].sess = 0
+            flush_conn(mut conns[ci], mut poll)
+        }
+    }
+    let j: u64 = 0
+    while j < conns.len() {
+        if !conns[j].dead { j += 1; continue }
+        let c = conns.swap_remove(j) catch { std.NotFound => break }
+        let _ = try std.sys.Poll.deregister(mut poll, c.fd)
+        fd_close(c.fd)
+        // the shell keeps running, detached, until the page reattaches or kills it
+        if c.sess != 0 && find_sess(sess, c.sess) is .Some(si) && sess[si].conn == c.id {
+            sess[si].conn = 0
+            sess[si].unacked = 0
+            if sess[si].paused { sess[si].paused = false; sess_interest(mut sess[si], mut poll) }
+        }
+    }
+}
+
+test "upgrade request parses" {
+    let u = parse_upgrade("GET /term?t=abc&sid=7&cols=120&rows=40 HTTP/1.1\r\nHost: 127.0.0.1:4848\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://127.0.0.1:4848")
+    assert u.ok && u.token == "abc" && u.sid == 7 && u.cols == 120u16 && u.rows == 40u16
+    assert u.key == "dGhlIHNhbXBsZSBub25jZQ=="
+    assert origin_allowed(u.origin, 4848u16) && !origin_allowed("http://evil.example", 4848u16) && !origin_allowed(u.origin, 4849u16)
+    assert !parse_upgrade("GET /other HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: x").ok
+    assert !parse_upgrade("GET /term HTTP/1.1\r\nSec-WebSocket-Key: x").ok
+}
+
+test "control messages parse" {
+    assert parse_control("r120x40") is .Resize { cols: 120u16, rows: 40u16 }
+    assert parse_control("r0x99999") is .Resize { cols: 2u16, rows: 1000u16 }
+    assert parse_control("a65536") is .Ack { n: 65536 }
+    assert parse_control("k") is .Kill
+    assert parse_control("rxx") is .Unknown
+}
