@@ -44,7 +44,9 @@ this was measured.
 - **Terminal** (Ctrl+`, or Terminal in the status bar; Ctrl+Shift+` for another): your `$SHELL`
   in xterm.js (WebGL), talking over a WebSocket straight to the shell's pty on a dedicated
   thread, not through the editor's HTTP server. Shells survive a page reload and reattach with
-  their scrollback. Keystroke round trip measured at about 0.4 ms median, 1.7 ms p99.
+  their scrollback. Full-screen programs work: vim, less, top, tmux, python, and agent CLIs
+  such as Claude Code and pi. Heavy output is sent in large batches and throttled to what the
+  page has drawn, so Ctrl+C stays instant during a flood.
 - **CSV/TSV** open as an editable grid. Images, PDFs, audio and video open in a viewer.
 
 ```
@@ -81,6 +83,7 @@ banner offers Reload or Keep mine.
 | Shift+Alt+F, Shift+Alt+O | Format, organize imports |
 | Ctrl+Shift+M, F8 | Problems panel, next problem |
 | Ctrl+Shift+F | Search in files |
+| Ctrl+` / Ctrl+Shift+` | Show or hide the terminal / open another |
 | Ctrl+Shift+[ / ] | Fold / unfold |
 | J / K, V | PR view: next / previous file, mark viewed |
 
@@ -141,6 +144,7 @@ blood test            # Blood unit tests
 tests/e2e/run.sh      # browser tests (Node + headless Chromium)
 tests/e2e/lsp-run.sh [ty|basedpyright-langserver|pyright-langserver]
                       # Python language feature tests (also needs uv, the server, ruff)
+tests/e2e/term-run.sh # terminal tests: vim, less, top, tmux, python, claude, pi when installed
 (cd web && npm install)   # only to change the editor bundle
 ```
 
@@ -148,7 +152,9 @@ Python features need a language server (`uv tool install ty`, or basedpyright / 
 formatting needs `ruff` or `black`, and organize imports with ty needs `ruff`. See [docs/python.md](docs/python.md).
 
 The server listens on 127.0.0.1 only, every API call needs the random token printed in the
-URL, and paths can't leave the folder you opened.
+URL, and paths can't leave the folder you opened. The terminal's WebSocket port is also
+127.0.0.1 only and needs the same token, and it only accepts connections from the editor's own
+page (checked with the `Origin` header), so other websites can't open a shell.
 
 ## License
 
