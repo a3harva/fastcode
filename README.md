@@ -3,6 +3,11 @@
 A local file editor written in [Blood](https://github.com/anomalyco/blood), styled after [px0](https://github.com/px0-ai/px0).
 Run `fastcode .` and a browser tab opens on the folder.
 
+fastcode itself uses about 5–15 MB of memory; almost everything else is the Python language
+server, and that grows with the project. With ty, fastcode plus its language server used 75 MB
+on a 178-file Python project, against 496 MB with basedpyright. See [Memory](#memory) for how
+this was measured.
+
 - **Markdown** is edited rendered, like a document. Blocks you don't touch are written back
   byte for byte; only edited blocks are turned back into Markdown.
 - **Code** opens in a CodeMirror 6 editor: syntax highlighting for 40+ languages, folding
@@ -96,6 +101,36 @@ banner offers Reload or Keep mine.
 | `web/src/editor.js` | The code editor (CodeMirror 6 + its LSP client), bundled to `ui/editor.bundle.js` |
 | `ui/index.html` | The whole browser UI |
 | `assets.blood` | Generated from `ui/index.html` and the editor bundle by `tools/embed.sh` |
+
+## Memory
+
+Proportional set size (PSS) in MB, measured on Linux before the integrated terminal was added.
+**The browser tab is not included.** No comparison with other editors was measured.
+
+fastcode and its language server, 178-file Python project, 2 files open, after using hover,
+references, completion and symbol search:
+
+| Language server | fastcode + server |
+|---|---|
+| ty (default) | 75 |
+| basedpyright | 496 |
+
+Day-to-day use with ty, sampled twice a second for 50 seconds:
+
+| Project | Low | Peak | fastcode alone |
+|---|---|---|---|
+| 178 Python files, active editing | 65 | 157 | 7–10 |
+| 471 Python files, loaded but idle | 386 | 387 | 14.5 |
+
+Language servers alone, same requests, 178-file project, no virtual environment, one run
+each:
+
+| Server | 2 files open | After use |
+|---|---|---|
+| ty 1.5.0 | 70 | 128 |
+| Zuban 0.11.2 | 48 | 118 |
+| Pyrefly 1.5.3 | 237 | 238 |
+| basedpyright 1.40.3 | 355 | 494 |
 
 ## Build and test
 
