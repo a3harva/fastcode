@@ -428,36 +428,47 @@ priv fn flush_input(mut s: Sess, mut poll: std.sys.Poller) needs { std.os.Libc, 
 
 /// Moves the shell's output to its page (and the scrollback) as fast as it comes.
 priv fn pump_output(si: u64, mut sess: Vec<Sess>, mut conns: Vec<Conn>, mut chunk: std.bytes.Bytes, mut poll: std.sys.Poller) needs { std.os.Libc, std.sys.Poll } {
-    let reads: u64 = 0
-    while reads < READS_PER_WAKE && !sess[si].paused {
+    // Read until the pty is empty (or READ_CHUNK is gathered), then send one frame: a lone
+    // keystroke echo still goes out on the first read, while a flood of small writes (`seq`)
+    // becomes a few large frames instead of thousands of tiny ones.
+    let rounds: u64 = 0
+    while rounds < READS_PER_WAKE && !sess[si].paused {
         chunk.clear()
-        match fd_read(sess[si].fd, mut chunk, READ_CHUNK) {
-            .Ok(0) => { sess[si].exited = true; break }
-            .Ok(n) => {
-                reads += 1
-                sess[si].scroll.push_bytes(chunk.view_of())
-                if sess[si].scroll.len() > 2 * SCROLLBACK {
-                    let extra = sess[si].scroll.len() - SCROLLBACK
-                    sess[si].scroll.consume(extra)
+        let ended = false
+        loop {
+            let room = READ_CHUNK - chunk.len()
+            if room == 0 { break }
+            match fd_read(sess[si].fd, mut chunk, room) {
+                .Ok(0) => { ended = true; break }
+                .Ok(_) => {}
+                .Err(code) => {
+                    if code == std.os.EINTR { continue }
+                    if code != std.os.EAGAIN { ended = true }   // EIO: the shell and its tty are gone
+                    break
                 }
-                let cid = sess[si].conn
-                if cid != 0 && find_conn(conns, cid) is .Some(ci) && !conns[ci].closing {
-                    http.ws_encode_frame_into(mut conns[ci].tx, true, 2u8, chunk.view_of(), .None)
-                    flush_conn(mut conns[ci], mut poll)
-                    sess[si].unacked += n
-                    if sess[si].unacked > FLOW_HIGH {
-                        sess[si].paused = true
-                        sess_interest(mut sess[si], mut poll)
-                    }
-                }
-                if n < READ_CHUNK { break }
-            }
-            .Err(code) => {
-                if code == std.os.EAGAIN || code == std.os.EINTR { break }
-                sess[si].exited = true   // EIO: the shell and everything on its tty are gone
-                break
             }
         }
+        let n = chunk.len()
+        if n > 0 {
+            rounds += 1
+            sess[si].scroll.push_bytes(chunk.view_of())
+            if sess[si].scroll.len() > 2 * SCROLLBACK {
+                let extra = sess[si].scroll.len() - SCROLLBACK
+                sess[si].scroll.consume(extra)
+            }
+            let cid = sess[si].conn
+            if cid != 0 && find_conn(conns, cid) is .Some(ci) && !conns[ci].closing {
+                http.ws_encode_frame_into(mut conns[ci].tx, true, 2u8, chunk.view_of(), .None)
+                flush_conn(mut conns[ci], mut poll)
+                sess[si].unacked += n
+                if sess[si].unacked > FLOW_HIGH {
+                    sess[si].paused = true
+                    sess_interest(mut sess[si], mut poll)
+                }
+            }
+        }
+        if ended { sess[si].exited = true; break }
+        if n < READ_CHUNK { break }
     }
 }
 

@@ -2626,6 +2626,8 @@ $("#panel-tabs").addEventListener("click", e => {
   if (b.id === "term-new") newTerminal();
   if (b.id === "term-kill") killTerminal(TERM.active);
   if (b.dataset.term) focusTerminal(TERMS.find(x => x.id === +b.dataset.term));
+  // toolbar clicks must not steal the keyboard from the shell
+  if (PANEL.tab === "terminal" && TERM.active && b.id !== "panel-close" && b.id !== "term-kill") requestAnimationFrame(() => TERM.active && TERM.active.h.focus());
 });
 /* panel height: drag the top edge */
 $("#panel-resize").addEventListener("mousedown", e => {
