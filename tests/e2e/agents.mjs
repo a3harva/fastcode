@@ -40,6 +40,8 @@ await page.keyboard.press("Control+Shift+A");
 check("Ctrl+Shift+A opens the Agents view", await page.evaluate(() => S.mode === "agents" && document.body.classList.contains("agents")));
 check("the file tree is hidden", await page.$eval("#side", e => getComputedStyle(e).display === "none"));
 check("the project name is at the top", (await page.textContent("#agents-proj")).includes("agfix"));
+await waitFor(async () => (await page.textContent("#ag-scope")) !== "");
+check("the scope counts the repository's worktrees", (await page.textContent("#ag-scope")) === "this folder + 2 worktrees", await page.textContent("#ag-scope"));
 
 /* listing */
 await waitFor(async () => (await names()).length >= 3);

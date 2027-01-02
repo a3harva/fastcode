@@ -103,6 +103,8 @@ pub struct AgentList {
     now: u64
     /// The branch `ahead` counts against (`main`, else `master`, else empty).
     base: str
+    /// How many git worktrees the repository has besides the main checkout.
+    worktrees: u64
     agents: Vec<Agent>
     error: str
 }
@@ -560,7 +562,7 @@ pub fn list_agents(root: str, config: str, prefix: [str]) -> AgentList needs { s
     let snap = run_script(SNAPSHOT, args)
     let sec = split_sections(snap)
     let project = base_of(root)
-    if sec.len() < 6 { return AgentList { project, root: root.clone(), now: 0, base: "", agents: [], error: "could not run tmux" } }
+    if sec.len() < 6 { return AgentList { project, root: root.clone(), now: 0, base: "", worktrees: 0, agents: [], error: "could not run tmux" } }
     let head = sec[0].lines()
     let now = if head.len() > 0 { num(head[0]) } else { 0 }
     let own_pid = if head.len() > 1 { num(head[1]) } else { 0 }
@@ -583,7 +585,8 @@ pub fn list_agents(root: str, config: str, prefix: [str]) -> AgentList needs { s
         apply_details(mut agents, now, run_script(DETAILS, dargs))
     }
     sort_agents(mut agents)
-    AgentList { project, root: root.clone(), now, base, agents, error: "" }
+    let extra = if worktrees.len() > 0 { worktrees.len() - 1 } else { 0 }
+    AgentList { project, root: root.clone(), now, base, worktrees: extra, agents, error: "" }
 }
 
 @derive(std.Json)

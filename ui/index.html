@@ -3165,8 +3165,7 @@ function agDraw() {
   if (!AG.sel && list.length) AG.sel = list[0].pane;
   const working = list.filter(a => a.status === "working").length, waiting = list.filter(a => a.status === "waiting").length, hidden = agAll().filter(a => a.hidden);
   $("#agents-proj").innerHTML = `<b>${esc(j ? j.project : baseOf(S.root))}</b> · ${esc(S.root)} · ${working} working · ${waiting} waiting · ${hidden.length} completed`;
-  const wts = new Set(agAll().map(a => a.worktree));
-  $("#ag-scope").textContent = j ? `this folder${wts.size > 1 ? ` + ${wts.size - 1} worktree${wts.size > 2 ? "s" : ""}` : ""}` : "";
+  $("#ag-scope").textContent = j ? `this folder${j.worktrees ? ` + ${j.worktrees} worktree${j.worktrees > 1 ? "s" : ""}` : ""}` : "";
   $("#ag-cards").innerHTML = list.map(a => {
     const since = AG.since.get(a.pane), age = a.status === "exited" ? "" : agAgo(now - (since ? since.t : a.activity)), wt = agWorktree(a);
     return `<div class="ag-card ${a.status}${a.pane === AG.sel ? " on" : ""}" data-pane="${esc(a.pane)}" title="tmux ${esc(a.session)} ${esc(a.pane)}">
