@@ -1,0 +1,113 @@
+namespace fastcode
+
+test "find_fold folds ASCII case and reports no match as the length" {
+    let hay: [u8] = "let Foo = fOO + bar"
+    assert find_fold(hay, 0, "foo") == 4
+    assert find_fold(hay, 5, "foo") == 10
+    assert find_fold(hay, 11, "foo") == hay.len()
+    assert find_fold(hay, 0, "bar") == 16
+    assert find_fold(hay, 0, "barx") == hay.len()
+    assert find_fold(hay, 0, "= f") == 8
+    assert find_fold("ab", 0, "abc") == 2
+    assert find_fold("x_y", 0, "_y") == 1
+}
+
+test "preview trims CR, keeps short lines and keeps a far match in view" {
+    assert preview("hello\r", 0, 5) == "hello"
+    let long = "a".repeat(300)
+    long.push("NEEDLE")
+    long.push("b".repeat(100))
+    let p = preview(long, 300, 6)
+    assert p.starts_with("…")
+    assert p.contains("NEEDLE")
+    let near = preview(long, 0, 1)
+    assert near.len() == 240
+    // never cuts a character in two
+    let wide = "é".repeat(200)
+    let w = preview(wide, 0, 1)
+    assert w.len() == 240
+    let w2 = preview(wide, 301, 2)
+    assert !w2.contains("\u{FFFD}")
+    assert w2.contains("é")
+}
+
+test "parse_rg_line reads path, line, column and text" {
+    let rec: [u8] = "./src/a b.py\u{0}12:5:    def main():"
+    let hit = parse_rg_line(rec, 4) ?? { assert false; return }
+    assert hit.path == "src/a b.py"
+    assert hit.line == 12
+    assert hit.col == 5
+    assert hit.text == "    def main():"
+    let colon: [u8] = "x:y.txt\u{0}1:1:a:b"
+    let h2 = parse_rg_line(colon, 1) ?? { assert false; return }
+    assert h2.path == "x:y.txt"
+    assert h2.text == "a:b"
+    assert parse_rg_line("no separator", 1).is_none()
+}
+
+test "parse_ls_files drops deleted files and untracked build folders, keeps tracked ones" {
+    let out = "H a.txt\u{0}H build/keep.c\u{0}H gone.txt\u{0}R gone.txt\u{0}? new.md\u{0}? node_modules/x/y.js\u{0}? dist/app.js\u{0}S sparse.txt\u{0}"
+    let list = parse_ls_files(out)
+    assert list.files == ["a.txt", "build/keep.c", "new.md", "sparse.txt"]
+    assert !list.truncated
+}
+
+test "in_skipped_dir looks at folders only" {
+    assert in_skipped_dir("node_modules/a.js")
+    assert in_skipped_dir("web/dist/x.js")
+    assert !in_skipped_dir("dist")
+    assert !in_skipped_dir("src/build.rs")
+}
+
+test "list_files and both searches agree on a folder with and without git" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fastcode-search") catch { _ => { assert false; return } }
+        let dir = tmp.path()
+        let ok = try {
+            std.sys.Fs.make_dir_all(std.path.join(dir, "src/deep"))?
+            std.sys.Fs.make_dir_all(std.path.join(dir, "node_modules/pkg"))?
+            std.sys.write_text(std.path.join(dir, "src/main.py"), "import os\r\ndef Main():\n    return MAIN\n")?
+            std.sys.write_text(std.path.join(dir, "src/deep/notes.txt"), "nothing here\nmain again\n")?
+            std.sys.write_text(std.path.join(dir, "node_modules/pkg/index.js"), "main()\n")?
+            std.sys.Fs.write(std.path.join(dir, "blob.bin"), [109u8, 97u8, 105u8, 110u8, 0u8, 1u8])?
+        }
+        assert ok.is_ok()
+        let list = walk_files(dir)
+        assert list.files == ["blob.bin", "src/deep/notes.txt", "src/main.py"]
+        let b = search_builtin(dir, "MaIn")
+        assert b.hits.len() == 3
+        assert b.hits[0].path == "src/deep/notes.txt"
+        assert b.hits[0].line == 2
+        assert b.hits[0].col == 1
+        assert b.hits[1].path == "src/main.py"
+        assert b.hits[1].line == 2
+        assert b.hits[1].col == 5
+        assert b.hits[1].text == "def Main():"
+        assert b.hits[2].line == 3
+        assert b.hits[2].col == 12
+        // rg, when installed, finds the same hits
+        if rg_search(dir, "MaIn") is .Some(r) {
+            assert r.hits.len() == 3
+            for i in 0..3u64 {
+                assert r.hits[i].path == b.hits[i].path
+                assert r.hits[i].line == b.hits[i].line
+                assert r.hits[i].col == b.hits[i].col
+                assert r.hits[i].text == b.hits[i].text
+            }
+        }
+        assert search_text(dir, "").hits.is_empty()
+        assert search_builtin(dir, "zzqq").hits.is_empty()
+        let _ = try tmp.close()
+    }
+}
+
+test "search skips dependency folders everywhere, build and dist only outside git" {
+    assert search_skips("node_modules", true)
+    assert search_skips(".venv", true)
+    assert !search_skips("build", true)
+    assert !search_skips("dist", true)
+    assert search_skips("build", false)
+    assert !search_skips("src", false)
+    assert in_search_skipped_dir("web/node_modules/x.js")
+    assert !in_search_skipped_dir("build/gulpfile.js")
+}

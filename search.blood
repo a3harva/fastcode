@@ -1,0 +1,338 @@
+namespace fastcode
+
+// The Ctrl+P file list and the Ctrl+Shift+F search in files.
+//
+// Both follow git when the folder is in a git work tree: the file list comes from
+// `git ls-files` (tracked files plus untracked ones `.gitignore` does not exclude), and search
+// runs `rg` when it is installed, which honours the same ignore files. Outside git, or without
+// `rg`, a directory walk and a built-in byte search do the work, skipping the usual build and
+// tool folders (`skip_dir`).
+
+@derive(std.Json)
+pub struct FileList {
+    files: Vec<str>
+    truncated: bool
+}
+
+@derive(std.Json)
+pub struct Hit {
+    path: str
+    line: u64
+    col: u64
+    text: str
+}
+
+@derive(std.Json)
+pub struct Hits {
+    hits: Vec<Hit>
+    truncated: bool
+}
+
+/// The most files the finder lists (the Linux kernel has about 100,000).
+const MAX_LISTED: u64 = 200000
+/// The most hits one search returns.
+const MAX_HITS: u64 = 2000
+/// Larger files are not searched.
+const MAX_SEARCH_BYTES: u64 = 2 * 1024 * 1024
+/// Longest line preview a hit carries, in bytes.
+const PREVIEW_MAX: u64 = 240
+/// No search or listing runs longer than this.
+const SEARCH_TIMEOUT_NS: u64 = 60 * 1000 * 1000 * 1000
+
+priv const SKIP_DIRS: [str; 15] = [".git", "node_modules", "target", ".venv", "venv", "__pycache__", ".pytest_cache",
+    ".mypy_cache", ".next", "dist", "build", ".cache", ".blood", ".idea", ".gradle"]
+
+/// Folders the file finder never descends into (outside git, and for untracked files).
+pub fn skip_dir(name: str) -> bool {
+    for d in SKIP_DIRS {
+        if d == name { return true }
+    }
+    false
+}
+
+/// Whether search in files skips the folder `name`. Outside git that is every `skip_dir`
+/// folder. In git, `.gitignore` decides, except that dependency and cache folders are skipped
+/// even when nothing ignores them; `build` and `dist` are searched, since projects often keep
+/// real source there.
+pub fn search_skips(name: str, git: bool) -> bool {
+    if !skip_dir(name) { return false }
+    !git || !(name == "build" || name == "dist")
+}
+
+/// Whether any folder in the relative path `rel` is one `skip_dir` skips.
+pub fn in_skipped_dir(rel: str) -> bool {
+    let parts = rel.split("/")
+    let n = parts.len()
+    for i in 0..n {
+        if i + 1 < n && skip_dir(parts[i]) { return true }
+    }
+    false
+}
+
+/// Whether a folder in `rel` is one search skips inside git (`search_skips`).
+pub fn in_search_skipped_dir(rel: str) -> bool {
+    let parts = rel.split("/")
+    let n = parts.len()
+    for i in 0..n {
+        if i + 1 < n && search_skips(parts[i], true) { return true }
+    }
+    false
+}
+
+/// Whether `root` is inside a git work tree (a `.git` in it or in a folder above it).
+pub fn in_git_tree(root: str) -> bool needs { std.sys.Fs } {
+    let dir = root.clone()
+    while true {
+        if std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false { return true }
+        let up = std.path.parent(dir) ?? return false
+        if up == dir || up.is_empty() { return false }
+        dir = up
+    }
+    false
+}
+
+/// Every file under `root` (relative paths, sorted) for the Ctrl+P finder.
+pub fn list_files(root: str) -> FileList needs { std.sys.Fs, std.sys.Process } {
+    if in_git_tree(root) {
+        if git_files(root) is .Some(list) {
+            if !list.files.is_empty() { return list }
+        }
+    }
+    walk_files(root)
+}
+
+/// The file list from `git ls-files`, or `.None` when git is missing or fails.
+priv fn git_files(root: str) -> Option<FileList> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["git", "ls-files", "-z", "-t", "-c", "-o", "-d", "--exclude-standard"])
+    cmd.cwd = root.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = SEARCH_TIMEOUT_NS
+    let out = std.sys.Process.run(cmd) catch { _ => return .None }
+    .Some(parse_ls_files(out.stdout))
+}
+
+/// Reads `git ls-files -z -t -c -o -d` output: tracked files (`H`, `S`, ...) are kept, deleted
+/// ones (`R`) dropped, and untracked ones (`?`) kept unless they sit in a `skip_dir` folder.
+pub fn parse_ls_files(out: str) -> FileList {
+    let removed: Set<str> = Set.new()
+    let entries: Vec<(u8, str)> = []
+    for rec in out.split("\0") {
+        if rec.len() < 3 || rec.byte(1) != ' ' { continue }
+        let tag = rec.byte(0)
+        let path: view str = rec[2..]
+        if tag == 'R' {
+            removed.insert(path.to_owned())
+        } else {
+            entries.push((tag, path.to_owned()))
+        }
+    }
+    let files: Vec<str> = []
+    let truncated = false
+    for e in entries {
+        let (tag, path) = e
+        if removed.contains(path) { continue }
+        if tag == '?' && in_skipped_dir(path) { continue }
+        if files.len() >= MAX_LISTED {
+            truncated = true
+            break
+        }
+        files.push(path.clone())
+    }
+    files.sort()
+    FileList { files, truncated }
+}
+
+/// Walks the folder, skipping `skip_dir` folders (used outside git).
+pub fn walk_files(root: str) -> FileList needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let stack: Vec<str> = [""]
+    let truncated = false
+    while (try stack.pop()).ok() is .Some(rel) {
+        let dir = std.path.join(root, rel)
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        for e in entries {
+            let child = if rel.is_empty() { e.name.clone() } else { std.path.join(rel, e.name) }
+            match e.kind {
+                .Dir => if !skip_dir(e.name) { stack.push(child) }
+                .File => files.push(child)
+                _ => {}
+            }
+        }
+        if files.len() >= MAX_LISTED {
+            truncated = true
+            break
+        }
+    }
+    files.sort()
+    FileList { files, truncated }
+}
+
+/// Case-insensitive text search over the project's text files (the Ctrl+Shift+F panel).
+/// Uses `rg` when it is installed, else the built-in search.
+pub fn search_text(root: str, q: str) -> Hits needs { std.sys.Fs, std.sys.Process } {
+    if q.is_empty() { return Hits { hits: [], truncated: false } }
+    if rg_search(root, q) is .Some(found) { return found }
+    search_builtin(root, q)
+}
+
+/// Search with ripgrep, streaming its output and stopping it after `MAX_HITS` hits.
+/// `.None` when `rg` cannot be started.
+pub fn rg_search(root: str, q: str) -> Option<Hits> needs { std.sys.Fs, std.sys.Process } {
+    let argv: Vec<str> = ["rg", "--no-config", "--ignore-case", "--fixed-strings", "--hidden", "--null", "--line-number",
+        "--column", "--no-heading", "--color", "never", "--no-messages", "--max-filesize", "2M", "--glob", "!.git"]
+    let git = in_git_tree(root)
+    for d in SKIP_DIRS {
+        if search_skips(d, git) {
+            argv.push("--glob")
+            argv.push("!$d/")
+        }
+    }
+    argv.push("--regexp")
+    argv.push(q.clone())
+    argv.push("./")
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = root.clone()
+    cmd.timeout_ns = SEARCH_TIMEOUT_NS
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Null,
+        own_group: true, reset_sigpipe: false,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { _ => return .None }
+    let out = std.bytes.Bytes.with_capacity(64 * 1024)
+    let hits: Vec<Hit> = []
+    let at: u64 = 0
+    let truncated = false
+    while true {
+        let n = child.read_stdout_some(mut out) catch { _ => 0 }
+        let buf = out.view_of()
+        while at < buf.len() {
+            let nl = buf.find_byte(at, buf.len(), '\n')
+            if nl == buf.len() { break }
+            if parse_rg_line(buf[at..nl], q.len()) is .Some(hit) { hits.push(hit) }
+            at = nl + 1
+            if hits.len() >= MAX_HITS {
+                truncated = true
+                break
+            }
+        }
+        if truncated || n == 0 { break }
+    }
+    if truncated {
+        child.abort()
+    } else {
+        let _ = try child.wait()
+    }
+    hits.sort_by { a, b => hit_order(a, b) }
+    .Some(Hits { hits, truncated })
+}
+
+priv fn hit_order(a: Hit, b: Hit) -> Ordering {
+    let c = a.path.cmp(b.path)
+    if !(c is .Equal) { return c }
+    a.line.cmp(b.line)
+}
+
+/// One `rg --null --line-number --column` line: `./path\0LINE:COL:text`.
+pub fn parse_rg_line(rec: [u8], qlen: u64) -> Option<Hit> {
+    let z = rec.find_byte(0, rec.len(), 0)
+    if z == rec.len() { return .None }
+    let p0: u64 = if z >= 2 && rec[0] == '.' && rec[1] == '/' { 2 } else { 0 }
+    let path = std.text.from_utf8_lossy(rec[p0..z])
+    let c1 = rec.find_byte(z + 1, rec.len(), ':')
+    if c1 == rec.len() { return .None }
+    let c2 = rec.find_byte(c1 + 1, rec.len(), ':')
+    if c2 == rec.len() { return .None }
+    let line = std.num.parse_u64(std.text.from_utf8_lossy(rec[z + 1..c1])) ?? return .None
+    let col = std.num.parse_u64(std.text.from_utf8_lossy(rec[c1 + 1..c2])) ?? return .None
+    let text = rec[c2 + 1..]
+    let at = if col > 0 { col - 1 } else { 0 }
+    Option.Some(Hit { path, line, col, text: preview(text, at, qlen) })
+}
+
+/// The line shown for a hit: at most `PREVIEW_MAX` bytes, cut at character boundaries, and
+/// moved along a long line so the match at byte `at` (length `qlen`) stays in view.
+pub fn preview(line: [u8], at: u64, qlen: u64) -> str {
+    let end = line.len()
+    if end > 0 && line[end - 1] == '\r' { end -= 1 }
+    if end <= PREVIEW_MAX { return std.text.from_utf8_lossy(line[0..end]) }
+    let start: u64 = 0
+    if at + qlen > PREVIEW_MAX - 20 && at < end {
+        start = if at > 60 { at - 60 } else { 0 }
+        while start > 0 && (line[start] & 192) == 128 { start -= 1 }
+    }
+    let stop = std.num.min(end, start + PREVIEW_MAX)
+    while stop < end && stop > start && (line[stop] & 192) == 128 { stop -= 1 }
+    let s = if start > 0 { "…" } else { "" }
+    s.push(std.text.from_utf8_lossy(line[start..stop]))
+    s
+}
+
+/// Byte offset of the first ASCII-case-insensitive match of `needle` (already lowercased) in
+/// `hay[from..]`, or `hay.len()` when there is none.
+pub fn find_fold(hay: [u8], from: u64, needle: [u8]) -> u64 {
+    let n = needle.len()
+    let len = hay.len()
+    if n == 0 { return from }
+    if n > len { return len }
+    let last = len - n
+    let first = needle[0]
+    let upper = if first >= 'a' && first <= 'z' { first - 32 } else { first }
+    let i = from
+    while i <= last {
+        let hit = hay.find_byte2(i, last + 1, first, upper)
+        if hit > last { return len }
+        let k: u64 = 1
+        while k < n && std.text.ascii_lower(hay[hit + k]) == needle[k] { k += 1 }
+        if k == n { return hit }
+        i = hit + 1
+    }
+    len
+}
+
+priv fn looks_searchable(bytes: [u8]) -> bool {
+    if bytes.len() > MAX_SEARCH_BYTES { return false }
+    let n = std.num.min(bytes.len(), 8192)
+    if bytes.find_byte(0, n, 0) < n { return false }
+    std.bytes.is_valid_utf8(bytes)
+}
+
+/// The search without `rg`: each listed file is scanned as bytes, folding ASCII case as it
+/// goes, and only files with a match are split into lines.
+pub fn search_builtin(root: str, q: str) -> Hits needs { std.sys.Fs, std.sys.Process } {
+    let hits: Vec<Hit> = []
+    if q.is_empty() { return Hits { hits, truncated: false } }
+    let lower = std.text.ascii_lower_str(q)
+    let needle: [u8] = lower
+    let git = in_git_tree(root)
+    let files = list_files(root)
+    for rel in files.files {
+        if git && in_search_skipped_dir(rel) { continue }
+        let data = std.sys.Fs.read(std.path.join(root, rel)) catch { std.sys.IoError { .. } => continue }
+        let bytes: [u8] = data
+        let len = bytes.len()
+        let m = find_fold(bytes, 0, needle)
+        if m == len || !looks_searchable(bytes) { continue }
+        // walk forward from match to match, counting lines on the way
+        let line_no: u64 = 1
+        let counted: u64 = 0
+        while m < len {
+            let ls = m
+            while ls > 0 && bytes[ls - 1] != '\n' { ls -= 1 }
+            let c = counted
+            while c < ls {
+                let nl = bytes.find_byte(c, ls, '\n')
+                if nl == ls { break }
+                line_no += 1
+                c = nl + 1
+            }
+            counted = ls
+            let le = bytes.find_byte(m, len, '\n')
+            hits.push(Hit { path: rel.clone(), line: line_no, col: m - ls + 1, text: preview(bytes[ls..le], m - ls, needle.len()) })
+            if hits.len() >= MAX_HITS { return Hits { hits, truncated: true } }
+            if le == len { break }
+            m = find_fold(bytes, le + 1, needle)
+        }
+    }
+    Hits { hits, truncated: false }
+}

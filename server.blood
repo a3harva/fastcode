@@ -38,48 +38,6 @@ pub struct Opened {
 pub struct Highlighted { lines: Vec<str> }
 
 @derive(std.Json)
-pub struct FileList {
-    files: Vec<str>
-    truncated: bool
-}
-
-/// Folders the file finder never descends into.
-priv fn skip_dir(name: str) -> bool {
-    match name {
-        ".git" | "node_modules" | "target" | ".venv" | "venv" | "__pycache__" | ".pytest_cache" | ".mypy_cache"
-            | ".next" | "dist" | "build" | ".cache" | ".blood" | ".idea" | ".gradle" => true
-        _ => false
-    }
-}
-
-const MAX_LISTED: u64 = 50000
-
-/// Every file under `root` (relative paths) for the Ctrl+P finder, skipping build and tool folders.
-pub fn list_files(root: str) -> FileList needs { std.sys.Fs } {
-    let files: Vec<str> = []
-    let stack: Vec<str> = [""]
-    let truncated = false
-    while (try stack.pop()).ok() is .Some(rel) {
-        let dir = std.path.join(root, rel)
-        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
-        for e in entries {
-            let child = if rel.is_empty() { e.name.clone() } else { std.path.join(rel, e.name) }
-            match e.kind {
-                .Dir => if !skip_dir(e.name) { stack.push(child) }
-                .File => files.push(child)
-                _ => {}
-            }
-        }
-        if files.len() >= MAX_LISTED {
-            truncated = true
-            break
-        }
-    }
-    files.sort()
-    FileList { files, truncated }
-}
-
-@derive(std.Json)
 pub struct Saved { hash: str }
 
 @derive(std.Json)
@@ -252,7 +210,7 @@ priv fn route(req: http.Request, root: str, token: str, term_port: u16, config: 
         16 => http.Response.json(200, fetch_remotes(root))
         20 => http.Response.json(200, find_envs(root))
         21 => http.Response.json(200, format_python(root, q.python, q.path, req.body_bytes(), q.mode == "imports"))
-        22 => http.Response.json(200, search_text(root, q.q))
+        22 => http.Response.json(200, if q.mode == "builtin" { search_builtin(root, q.q) } else { search_text(root, q.q) })
         23 => http.Response.json(200, external_file(q.path)?)
         27 => http.Response.json(200, load_config(config, ui_html())).with_header("Cache-Control", "no-store")
         28 => http.Response.json(200, select_theme(config, q.q)?)
@@ -447,65 +405,6 @@ priv fn raw_file(root: str, rel: str) -> http.Response needs { std.sys.Fs } fail
     // Files from disk never run scripts in the editor's origin. PDFs are exempt because the
     // browser's PDF viewer refuses to load inside a sandbox.
     if mime == "application/pdf" { r } else { r.with_header("Content-Security-Policy", "sandbox") }
-}
-
-@derive(std.Json)
-pub struct Hit {
-    path: str
-    line: u64
-    col: u64
-    text: str
-}
-
-@derive(std.Json)
-pub struct Hits {
-    hits: Vec<Hit>
-    truncated: bool
-}
-
-const MAX_HITS: u64 = 2000
-
-/// Case-insensitive text search over the project's text files (the Ctrl+Shift+F panel).
-pub fn search_text(root: str, q: str) -> Hits needs { std.sys.Fs } {
-    let hits: Vec<Hit> = []
-    if q.is_empty() { return Hits { hits, truncated: false } }
-    let needle = std.text.ascii_lower_str(q)
-    let files = list_files(root)
-    for rel in files.files {
-        let full = std.path.join(root, rel)
-        let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => continue }
-        if bytes.len() > 2 * 1024 * 1024 || !looks_like_text(bytes) { continue }
-        let text = std.text.from_utf8_lossy(bytes)
-        if !std.text.ascii_lower_str(text).contains(needle) { continue }
-        let n: u64 = 0
-        for line in text.split("\n") {
-            n += 1
-            let at = std.text.ascii_lower_str(line).find(needle) ?? continue
-            let preview = if line.len() <= 240 { line.clone() } else { line_at(line, 1, 240) }
-            hits.push(Hit { path: rel.clone(), line: n, col: at + 1, text: preview })
-            if hits.len() >= MAX_HITS { return Hits { hits, truncated: true } }
-        }
-    }
-    Hits { hits, truncated: false }
-}
-
-/// Line `n` (1-based) of `text`, cut to `max` bytes at a character boundary.
-priv fn line_at(text: str, n: u64, max: u64) -> str {
-    let i: u64 = 0
-    for line in text.split("\n") {
-        i += 1
-        if i == n {
-            if line.len() <= max { return line.clone() }
-            let cut = max
-            while cut > 0 && !text_is_boundary(line, cut) { cut -= 1 }
-            return line[0..cut].clone()
-        }
-    }
-    ""
-}
-
-priv fn text_is_boundary(s: str, i: u64) -> bool {
-    i >= s.len() || (s.byte(i) & 192) != 128
 }
 
 /// Source files go to definition may land in outside the project: Python, TypeScript and
