@@ -1,0 +1,226 @@
+/* Browser tests for the TypeScript / JavaScript language features (tsfixture.sh builds the
+   project). Usage: node tslsp.mjs <url> <fixture> [server] */
+import { chromium } from "playwright";
+import fs from "fs";
+const url = process.argv[2], root = process.argv[3], want = process.argv[4] || "";
+(await import("child_process")).execSync(`cd ${root} && git checkout -q . && git clean -qfd src`);
+const b = await chromium.launch(); const page = await b.newPage({ viewport: { width: 1440, height: 900 } });
+const errs = []; page.on("pageerror", e => errs.push(String(e)));
+/* LSPLOG=file records every message the page sends to the servers, for debugging */
+if (process.env.LSPLOG) page.on("request", r => { if (r.url().includes("/api/lsp/send")) fs.appendFileSync(process.env.LSPLOG, r.postData() + "\n"); });
+await page.route(/fonts\.(googleapis|gstatic)/, r => r.abort());
+let pass = 0, fail = 0;
+const check = (name, ok, info) => { if (ok) { pass++; console.log("PASS", name); } else { fail++; console.log("FAIL", name, info ?? ""); } };
+const shot = n => page.screenshot({ path: `tslsp-${n}.png` });
+const cm = async fn => page.evaluate(fn);
+const at = (line, col) => page.evaluate(([l, c]) => S.active.cm.gotoLine(l, c), [line, col]);
+const where = () => cm(() => S.active.path + ":" + S.active.curLine);
+const ts = () => page.evaluate(() => lspOf("typescript"));
+const diagsOf = (file, sev) => page.evaluate(([f, s]) => (LSP.diags.get([...LSP.diags.keys()].find(u => u.endsWith(f))) || []).filter(d => !s || (d.severity || 1) === s), [file, sev]);
+await page.goto(url, { waitUntil: "domcontentloaded" });
+await page.evaluate(w => { localStorage.clear(); if (w) localStorage.setItem("fastcode.server.typescript", w); }, want);
+await page.reload({ waitUntil: "domcontentloaded" });
+await page.click('#tree .tr.dir[data-dir="src"]');
+await page.click('#tree .tr.file[data-file="src/service.ts"]');
+await page.waitForFunction(() => lspOf("typescript").state === "ready", null, { timeout: 30000 });
+const srv = (await ts()).server;
+console.log("server:", srv);
+check("TypeScript language server ready", !want || srv === want, srv);
+check("status bar shows the server", (await page.textContent("#st-lsp")).includes("● " + srv.replace(/-langserver$/, "")), await page.textContent("#st-lsp"));
+check("no Python interpreter button for a TypeScript file", await page.$eval("#st-env", e => e.hidden));
+check("the Python server is not started for a TypeScript project", await page.evaluate(() => lspOf("python").state === "off"));
+/* 1. diagnostics */
+await page.waitForFunction(() => [...LSP.diags.entries()].some(([u, l]) => u.endsWith("/src/service.ts") && l.length), null, { timeout: 30000 }).catch(() => {});
+check("diagnostics arrive", (await diagsOf("/src/service.ts", 1)).length >= 2, JSON.stringify(await diagsOf("/src/service.ts")).slice(0, 200));
+await page.waitForSelector(".cm-lintRange-error", { timeout: 5000 }).catch(() => {});
+check("error squiggles drawn", await page.$$eval(".cm-lintRange-error", x => x.length) >= 1);
+check("status bar counts problems", /⊗ [1-9]/.test(await page.textContent("#st-problems")), await page.textContent("#st-problems"));
+await page.keyboard.press("Control+Shift+M");
+await page.waitForSelector("#panel .pp-item");
+check("Problems panel lists diagnostics", (await page.textContent("#panel-body")).includes("undefinedName"));
+await page.click('#panel .pp-item:has-text("undefinedName")');
+await page.waitForFunction(() => S.active.curLine === 29, null, { timeout: 5000 }).catch(() => {});
+check("clicking a problem jumps to it", await cm(() => S.active.curLine) === 29);
+await page.keyboard.press("Control+Shift+M");
+/* 1b. diagnostics follow typing */
+const before = (await diagsOf("/src/service.ts", 1)).length;
+await page.evaluate(() => { const v = S.active.cm.view; v.dispatch({ changes: { from: v.state.doc.length, insert: "\nzzTypoName;\n" } }); });
+await page.waitForFunction(n => (LSP.diags.get([...LSP.diags.keys()].find(u => u.endsWith("/src/service.ts"))) || []).filter(d => (d.severity || 1) === 1).length > n, before, { timeout: 10000 }).catch(() => {});
+check("a new error appears while typing", (await diagsOf("/src/service.ts", 1)).length > before, (await diagsOf("/src/service.ts", 1)).length);
+await page.evaluate(() => { const ed = S.active.cm; ed.setText(ed.getText().replace("\nzzTypoName;\n", "")); });
+await page.waitForFunction(n => (LSP.diags.get([...LSP.diags.keys()].find(u => u.endsWith("/src/service.ts"))) || []).filter(d => (d.severity || 1) === 1).length === n, before, { timeout: 10000 }).catch(() => {});
+check("and goes away when fixed", (await diagsOf("/src/service.ts", 1)).length === before);
+/* 2. hover */
+await at(9, 20);
+const hp = await page.evaluate(() => { const v = S.active.cm.view; const c = v.coordsAtPos(v.state.selection.main.head); return [c.left + 2, (c.top + c.bottom) / 2]; });
+await page.mouse.move(hp[0], hp[1]);
+await page.waitForSelector(".cm-tooltip-hover", { timeout: 8000 }).catch(() => {});
+const hov = await page.textContent(".cm-tooltip-hover").catch(() => "");
+check("hover shows the signature", /makeUser/.test(hov) && /User/.test(hov), hov);
+await shot("hover");
+await page.mouse.move(700, 850);
+/* 3. go to definition */
+await at(25, 22);
+await page.keyboard.press("F12");
+await page.waitForFunction(() => S.active.curLine === 8, null, { timeout: 8000 }).catch(() => {});
+check("F12 jumps within the file (svc.add -> add)", await where() === "src/service.ts:8", await where());
+await at(2, 17);
+await page.keyboard.press("F12");
+await page.waitForFunction(() => S.active.path === "src/models.ts", null, { timeout: 8000 }).catch(() => {});
+check("F12 on an import opens the defining file", await where() === "src/models.ts:20", await where());
+await page.keyboard.press("Alt+ArrowLeft");
+await page.waitForFunction(() => S.active.path === "src/service.ts", null, { timeout: 5000 }).catch(() => {});
+check("Alt+Left goes back", await cm(() => S.active.curLine) === 2, await where());
+await page.mouse.move(700, 850);
+const xy = await page.evaluate(() => { const v = S.active.cm.view; const i = v.state.doc.toString().indexOf("greet(bob)") + 2; const c = v.coordsAtPos(i); return [c.left + 1, (c.top + c.bottom) / 2]; });
+await page.keyboard.down("Control");
+await page.mouse.click(xy[0], xy[1]);
+await page.keyboard.up("Control");
+await page.waitForFunction(() => S.active.path === "src/models.ts", null, { timeout: 8000 }).catch(() => {});
+check("Ctrl+click goes to a method in another file", await where() === "src/models.ts:11", await where());
+await page.click('.tab:has-text("service.ts")');
+await at(19, 14);
+await page.keyboard.press("F12");
+await page.waitForFunction(() => S.active.external, null, { timeout: 10000 }).catch(() => {});
+check("F12 into an installed package opens its types read-only", await cm(() => !!S.active.external && /node_modules\/tinyfmt\/index\.d\.ts$/.test(S.active.path)), await where());
+check("library file is not editable", await page.$eval("#edit-switch", e => e.hidden));
+await page.keyboard.press("Alt+ArrowLeft");
+await page.waitForFunction(() => S.active.path === "src/service.ts");
+/* 4. references */
+await at(9, 20);
+await page.keyboard.press("Shift+F12");
+await page.waitForSelector("#panel .pp-item", { timeout: 8000 });
+const refs = await page.textContent("#panel-body");
+check("Shift+F12 lists references across files", /references? to/.test(refs) && refs.includes("models.ts") && refs.includes("service.ts"), refs.slice(0, 160));
+await shot("refs");
+await page.click("#panel-close");
+/* 5. outline, breadcrumbs, project symbols */
+await page.keyboard.press("Control+Shift+O");
+await page.waitForSelector(".pal-item");
+const syms = await page.$$eval(".pal-item", x => x.map(i => i.textContent));
+check("Ctrl+Shift+O lists symbols", syms.some(s => s.includes("UserService")) && syms.some(s => s.includes("exportNames")), syms.slice(0, 6).join("|"));
+await page.keyboard.type("exportNames"); await page.keyboard.press("Enter");
+await page.waitForFunction(() => S.active.curLine === 14, null, { timeout: 5000 }).catch(() => {});
+check("picking a symbol jumps to it", await cm(() => S.active.curLine) === 14);
+await page.waitForFunction(() => !document.querySelector("#crumbs").hidden && document.querySelector("#crumbs").textContent.includes("exportNames"), null, { timeout: 5000 }).catch(() => {});
+check("breadcrumbs show class › method", /UserService.*exportNames/.test(await page.textContent("#crumbs")), await page.textContent("#crumbs"));
+await page.keyboard.press("Control+t");
+await page.keyboard.type("makeUs");
+await page.waitForFunction(() => [...document.querySelectorAll(".pal-item")].some(i => i.textContent.includes("makeUser")), null, { timeout: 8000 }).catch(() => {});
+check("Ctrl+T finds project symbols", (await page.textContent("#palette-list")).includes("models.ts"), await page.textContent("#palette-list"));
+await page.keyboard.press("Enter");
+await page.waitForFunction(() => S.active.path === "src/models.ts" && S.active.curLine === 20, null, { timeout: 5000 }).catch(() => {});
+check("workspace symbol jumps", await where() === "src/models.ts:20", await where());
+await page.click('.tab:has-text("service.ts")');
+/* 6. document highlight */
+await at(25, 10);
+await page.waitForSelector(".fc-hl-read, .fc-hl-write", { timeout: 5000 }).catch(() => {});
+check("uses of the symbol under the cursor are highlighted", await page.$$eval(".fc-hl-read, .fc-hl-write", x => x.length) >= 2);
+/* 7. completion, signature help, auto-import */
+check("TypeScript file is editable", await cm(() => !S.active.cm.isReadOnly()));
+await at(27, 33); await page.keyboard.press("End"); await page.keyboard.press("Enter");
+await page.keyboard.type("alice.bi");
+await page.waitForSelector(".cm-tooltip-autocomplete", { timeout: 8000 }).catch(() => {});
+const comp = await page.textContent(".cm-tooltip-autocomplete").catch(() => "");
+check("autocomplete offers methods", comp.includes("birthday"), comp.slice(0, 200));
+await shot("complete");
+await page.keyboard.press("Enter");
+await page.keyboard.type("(");
+const line = await cm(() => { const v = S.active.cm.view; return v.state.doc.lineAt(v.state.selection.main.head).text; });
+check("completion inserted", line.trim().startsWith("alice.birthday("), line);
+await page.keyboard.press("Escape");
+await page.evaluate(() => { const v = S.active.cm.view, l = v.state.doc.lineAt(v.state.selection.main.head); v.dispatch({ changes: { from: l.from, to: l.to, insert: "  " }, selection: { anchor: l.from + 2 } }); });
+await page.keyboard.type("alice.greet(");
+await page.waitForSelector(".cm-lsp-signature-tooltip", { timeout: 6000 }).catch(() => {});
+const sig = await page.textContent(".cm-lsp-signature-tooltip").catch(() => "");
+check("signature help while typing a call", sig.includes("other"), sig);
+await page.keyboard.press("Escape");
+await page.keyboard.type("bob);");
+await page.keyboard.press("Enter"); await page.keyboard.type("const cap = MAX_US");
+await page.waitForFunction(() => [...document.querySelectorAll(".cm-tooltip-autocomplete li")].some(li => li.textContent.startsWith("MAX_USERS")), null, { timeout: 8000 }).catch(() => {});
+const comp2 = await page.textContent(".cm-tooltip-autocomplete").catch(() => "");
+check("auto-import completion offered", comp2.includes("MAX_USERS"), comp2.slice(0, 200));
+await page.waitForTimeout(300);
+for (let i = 0; i < 3; i++) {
+  await page.keyboard.press("Enter");
+  const ok = await page.waitForFunction(() => /import \{[^}]*MAX_USERS[^}]*\} from "\.\/models"/.test(S.active.cm.getText()), null, { timeout: 2500 }).then(() => true, () => false);
+  if (ok || !(await page.$(".cm-tooltip-autocomplete"))) break;
+}
+check("accepting it adds the import", await cm(() => /import \{[^}]*MAX_USERS[^}]*\} from "\.\/models"/.test(S.active.cm.getText())), await cm(() => S.active.cm.getText().split("\n").slice(0, 4).join(" / ")));
+/* 8. quick fix: use a name from another module without importing it */
+await page.keyboard.press("End"); await page.keyboard.press("Enter"); await page.keyboard.type("const who: Named = alice;");
+await page.waitForFunction(() => (LSP.diags.get([...LSP.diags.keys()].find(u => u.endsWith("/src/service.ts"))) || []).some(d => /Named/.test(d.message)), null, { timeout: 10000 }).catch(() => {});
+await page.evaluate(() => { const ed = S.active.cm; ed.gotoPos(ed.getText().indexOf("Named = alice") + 1); });
+await page.keyboard.press("Control+.");
+await page.waitForSelector(".pal-item", { timeout: 8000 }).catch(() => {});
+const fixes = await page.textContent("#palette-list").catch(() => "");
+check("Ctrl+. offers an import fix", /import/i.test(fixes) && /Named|\.\/models/.test(fixes), fixes.slice(0, 200));
+await page.keyboard.press("Enter");
+await page.waitForFunction(() => /import \{[^}]*Named[^}]*\} from "\.\/models"/.test(S.active.cm.getText()), null, { timeout: 6000 }).catch(() => {});
+check("quick fix adds the import", await cm(() => /import \{[^}]*Named[^}]*\} from "\.\/models"/.test(S.active.cm.getText())), await cm(() => S.active.cm.getText().split("\n").slice(0, 4).join(" / ")));
+/* 9. rename in the file, then across files */
+await page.evaluate(() => { const ed = S.active.cm; ed.gotoPos(ed.getText().indexOf("alice = svc") + 1); });
+await page.keyboard.press("F2");
+await page.waitForSelector("#rename-box input", { timeout: 5000 });
+await page.fill("#rename-box input", "alicia");
+await page.keyboard.press("Enter");
+await page.waitForFunction(() => /alicia = svc/.test(S.active.cm.getText()), null, { timeout: 6000 }).catch(() => {});
+const rn = await cm(() => S.active.cm.getText());
+check("F2 renames every use", !/\balice\b/.test(rn.replace(/"alice"/g, "")) && (rn.match(/alicia/g) || []).length >= 4, (rn.match(/alicia/g) || []).length);
+await page.evaluate(() => { const ed = S.active.cm; ed.gotoPos(ed.getText().indexOf("greet(bob)") + 1); });
+await page.keyboard.press("F2");
+await page.waitForSelector("#rename-box input");
+await page.fill("#rename-box input", "sayHi");
+await page.keyboard.press("Enter");
+await page.waitForFunction(() => S.tabs.some(t => t.path === "src/models.ts" && t.cm && /\bsayHi\(other/.test(t.cm.getText())), null, { timeout: 8000 }).catch(() => {});
+check("rename updates other files", await cm(() => S.tabs.some(t => t.path === "src/models.ts" && t.cm && /\bsayHi\(other/.test(t.cm.getText()))));
+/* 10. organize imports: the unused `add` import goes */
+await page.keyboard.press("Alt+Shift+O");
+await page.waitForFunction(() => !/import \{ add \}/.test(S.active.cm.getText()), null, { timeout: 8000 }).catch(() => {});
+check("organize imports removes an unused import", await cm(() => !/import \{ add \}/.test(S.active.cm.getText()) && /from "tinyfmt"/.test(S.active.cm.getText())), await cm(() => S.active.cm.getText().split("\n").slice(0, 4).join(" / ")));
+/* 11. format through the server */
+await page.evaluate(() => { const ed = S.active.cm; ed.setText(ed.getText().replace("exportNames(): string {", "exportNames( ):string{")); });
+await page.keyboard.press("Alt+Shift+F");
+await page.waitForFunction(() => /exportNames\(\): string \{/.test(S.active.cm.getText()), null, { timeout: 8000 }).catch(() => {});
+check("Shift+Alt+F formats with the language server", await cm(() => /exportNames\(\): string \{/.test(S.active.cm.getText())), await cm(() => (S.active.cm.getText().match(/.*exportNames.*/) || [""])[0]));
+/* 12. save */
+await page.keyboard.press("Control+s");
+await page.waitForFunction(() => !S.active.dirty, null, { timeout: 5000 }).catch(() => {});
+check("saved to disk", fs.readFileSync(`${root}/src/service.ts`, "utf8").includes("alicia"));
+/* 13. inlay hints */
+await page.click("#st-lsp");
+const menu = await page.textContent("#palette-list");
+check("server menu lists the TypeScript servers and no Python items", menu.includes("tsgo") && menu.includes("vtsls") && !menu.includes("interpreter"), menu.slice(0, 300));
+await page.keyboard.type("inlay"); await page.keyboard.press("Enter");
+await page.waitForSelector(".fc-inlay", { timeout: 8000 }).catch(() => {});
+check("inlay type hints", await page.$$eval(".fc-inlay", x => x.length) >= 1);
+await shot("inlay");
+/* 14. JavaScript (checked through JSDoc) and TSX files use the same server */
+await page.evaluate(() => openFile("src/util.js"));
+await page.waitForFunction(() => [...LSP.diags.entries()].some(([u, l]) => u.endsWith("/src/util.js") && l.some(d => (d.severity || 1) === 1)), null, { timeout: 15000 }).catch(() => {});
+check("JavaScript file gets type errors (checkJs)", (await diagsOf("/src/util.js", 1)).length >= 1, JSON.stringify(await diagsOf("/src/util.js")).slice(0, 200));
+await page.waitForFunction(() => S.active.path === "src/util.js" && S.active.cm);
+await page.evaluate(() => { const ed = S.active.cm; ed.gotoPos(ed.getText().indexOf("add(1") + 1); });
+await page.keyboard.press("F12");
+await page.waitForFunction(() => S.active.curLine === 7, null, { timeout: 8000 }).catch(() => {});
+check("F12 in a JavaScript file", await where() === "src/util.js:7", await where());
+await page.evaluate(() => openFile("src/view.tsx"));
+await page.waitForFunction(() => S.active.path === "src/view.tsx" && S.active.cm);
+await page.evaluate(() => { const ed = S.active.cm; ed.gotoPos(ed.getText().indexOf("u.name") + 3); });
+await page.keyboard.press("F12");
+await page.waitForFunction(() => S.active.path === "src/models.ts", null, { timeout: 8000 }).catch(() => {});
+check("F12 in a TSX file reaches the model", /^src\/models\.ts:(3|8)$/.test(await where()), await where());
+/* 15. opening a Python file starts the Python server next to it (the status bar follows the file) */
+fs.writeFileSync(`${root}/src/tool.py`, "def f(x: int) -> int:\n    return x\n");
+await page.evaluate(() => openFile("src/tool.py"));
+await page.waitForFunction(() => ["ready", "missing"].includes(lspOf("python").state), null, { timeout: 20000 }).catch(() => {});
+check("a Python file starts the Python server too", await page.evaluate(() => ["ready", "missing"].includes(lspOf("python").state) && lspOf("typescript").state === "ready"));
+check("status bar follows the file's language", !(await page.$eval("#st-env", e => e.hidden)) && (await page.getAttribute("#st-lsp", "data-lang")) === "python");
+await page.click('.tab:has-text("service.ts")');
+check("and back", (await page.getAttribute("#st-lsp", "data-lang")) === "typescript" && await page.$eval("#st-env", e => e.hidden));
+fs.rmSync(`${root}/src/tool.py`);
+console.log("servers:", JSON.stringify(await page.evaluate(() => LSP.langs)));
+console.log(`${pass}/${pass + fail} passed`);
+console.log("page errors:", errs.join("\n") || "none");
+await b.close();
+process.exit(fail ? 1 : 0);
