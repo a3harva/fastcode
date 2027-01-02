@@ -232,80 +232,119 @@ class InlayWidget extends WidgetType {
   ignoreEvent() { return true; }
 }
 
-/* ---------- the language server connection ---------- */
-const L = {
-  host: null, client: null, sid: 0, state: "off", server: "", alive: false, sendQ: Promise.resolve(),
-  handlers: [], diags: new Map(), onDiag: null, onState: null, fast: 0, settings: {},
-};
-function setState(s, detail) { L.state = s; if (L.onState) L.onState(s, detail || ""); }
-function deliver(msgs) {
+/* ---------- the language server connections: one per language ---------- */
+/* Which language server a file goes to, and the languageId it is opened with. TypeScript's
+   server also serves JavaScript. */
+const LSP_LANGS = [
+  [/\.(py|pyi|pyw)$/i, "python", "python"],
+  [/\.(ts|mts|cts)$/i, "typescript", "typescript"], [/\.tsx$/i, "typescript", "typescriptreact"],
+  [/\.(js|mjs|cjs)$/i, "typescript", "javascript"], [/\.jsx$/i, "typescript", "javascriptreact"],
+];
+export function lspLang(path) { const m = LSP_LANGS.find(([re]) => re.test(path)); return m ? m[1] : null; }
+const languageIdOf = path => { const m = LSP_LANGS.find(([re]) => re.test(path)); return m ? m[2] : "plaintext"; };
+const H = { host: null, onDiag: null, onState: null };
+const LS = {};
+function conn(lang) {
+  return LS[lang] || (LS[lang] = {
+    lang, client: null, sid: 0, state: "off", server: "", alive: false, sendQ: Promise.resolve(),
+    handlers: [], diags: new Map(), fast: 0, settings: {}, pullTimer: null,
+  });
+}
+/* the connection for a request: the file's language, else the one asked for, else any running one */
+function connFor(params, lang) {
+  const uri = params && params.textDocument && params.textDocument.uri;
+  const l = (uri && lspLang(uri)) || lang || Object.keys(LS).find(k => LS[k].state === "ready");
+  return l ? conn(l) : null;
+}
+function setState(L, s, detail) { L.state = s; if (H.onState) H.onState(L.lang, s, detail || ""); }
+function deliver(L, msgs) {
   for (const m of msgs) {
-    if (m.id != null && m.method) { serverRequest(m); continue; }
+    if (m.id != null && m.method) { serverRequest(L, m); continue; }
     if (m.method === "$/progress" || m.method === "window/workDoneProgress/create") continue;
     const s = JSON.stringify(m);
     for (const h of L.handlers) h(s);
   }
 }
-async function serverRequest(m) {
+async function serverRequest(L, m) {
   let result = null, error = null;
   try {
-    if (m.method === "workspace/configuration") result = (m.params.items || []).map(it => configFor(it.section));
-    else if (m.method === "workspace/applyEdit") result = { applied: await L.host.applyWorkspaceEdit(m.params.edit) };
-    else if (m.method === "window/showDocument") { await L.host.displayUri(m.params.uri, m.params.selection); result = { success: true }; }
-    else if (["client/registerCapability", "client/unregisterCapability", "window/workDoneProgress/create", "workspace/semanticTokens/refresh", "workspace/inlayHint/refresh", "workspace/diagnostic/refresh"].includes(m.method)) result = null;
+    if (m.method === "workspace/configuration") result = (m.params.items || []).map(it => configFor(L, it.section));
+    else if (m.method === "workspace/applyEdit") result = { applied: await H.host.applyWorkspaceEdit(m.params.edit) };
+    else if (m.method === "window/showDocument") { await H.host.displayUri(m.params.uri, m.params.selection); result = { success: true }; }
+    else if (m.method === "workspace/diagnostic/refresh") { result = null; pullAll(L); }
+    else if (["client/registerCapability", "client/unregisterCapability", "window/workDoneProgress/create", "workspace/semanticTokens/refresh", "workspace/inlayHint/refresh"].includes(m.method)) result = null;
     else error = { code: -32601, message: "Method not implemented" };
   } catch (e) { error = { code: -32603, message: String(e && e.message || e) }; }
-  rawSend(JSON.stringify(error ? { jsonrpc: "2.0", id: m.id, error } : { jsonrpc: "2.0", id: m.id, result }));
+  rawSend(L, JSON.stringify(error ? { jsonrpc: "2.0", id: m.id, error } : { jsonrpc: "2.0", id: m.id, result }));
 }
-function configFor(section) {
+/* TypeScript's settings: inlay hints on, and the formatter's defaults. The same preferences go
+   to tsserver-based servers at initialize. */
+const TS_PREFS = {
+  includeInlayParameterNameHints: "literals", includeInlayFunctionParameterTypeHints: true, includeInlayVariableTypeHints: true,
+  includeInlayPropertyDeclarationTypeHints: true, includeInlayFunctionLikeReturnTypeHints: true, includeInlayEnumMemberValueHints: true,
+  includeCompletionsForModuleExports: true, includeCompletionsWithInsertText: true, importModuleSpecifierPreference: "shortest",
+};
+const TS_SECTION = {
+  inlayHints: { parameterNames: { enabled: "literals" }, parameterTypes: { enabled: true }, variableTypes: { enabled: true },
+    propertyDeclarationTypes: { enabled: true }, functionLikeReturnTypes: { enabled: true }, enumMemberValues: { enabled: true } },
+  suggest: { autoImports: true, includeCompletionsForImportStatements: true }, preferences: { importModuleSpecifier: "shortest" },
+  format: { insertSpaceAfterCommaDelimiter: true, insertSpaceBeforeAndAfterBinaryOperators: true, insertSpaceAfterKeywordsInControlFlowStatements: true },
+  tsserver: { maxTsServerMemory: 3072 },
+};
+function configFor(L, section) {
   const s = L.settings;
-  const analysis = { autoImportCompletions: true, autoSearchPaths: true, useLibraryCodeForTypes: true, diagnosticMode: s.diagnosticMode || "openFilesOnly", typeCheckingMode: s.typeCheckingMode || "standard",
-    inlayHints: { variableTypes: true, functionReturnTypes: true, callArgumentNames: true, genericTypes: false } };
-  // ty reads its section once, at startup (it ignores didChangeConfiguration), so the page
-  // restarts it when the interpreter changes.
-  const ty = { diagnosticMode: s.diagnosticMode || "openFilesOnly", completions: { autoImport: true },
-    inlayHints: { variableTypes: true, callArgumentNames: true, parameterTypes: true, returnTypes: true },
-    configuration: s.pythonPath ? { environment: { python: s.pythonPath } } : {} };
-  const all = { python: { pythonPath: s.pythonPath || undefined, analysis }, basedpyright: { analysis, disableOrganizeImports: false }, pyright: { disableOrganizeImports: false }, ty };
+  let all;
+  if (L.lang === "typescript") all = { typescript: { ...TS_SECTION, inlayHints: { ...TS_SECTION.inlayHints, ...TS_PREFS } }, javascript: { ...TS_SECTION, inlayHints: { ...TS_SECTION.inlayHints, ...TS_PREFS } }, vtsls: { autoUseWorkspaceTsdk: true } };
+  else {
+    const analysis = { autoImportCompletions: true, autoSearchPaths: true, useLibraryCodeForTypes: true, diagnosticMode: s.diagnosticMode || "openFilesOnly", typeCheckingMode: s.typeCheckingMode || "standard",
+      inlayHints: { variableTypes: true, functionReturnTypes: true, callArgumentNames: true, genericTypes: false } };
+    // ty reads its section once, at startup (it ignores didChangeConfiguration), so the page
+    // restarts it when the interpreter changes.
+    const ty = { diagnosticMode: s.diagnosticMode || "openFilesOnly", completions: { autoImport: true },
+      inlayHints: { variableTypes: true, callArgumentNames: true, parameterTypes: true, returnTypes: true },
+      configuration: s.pythonPath ? { environment: { python: s.pythonPath } } : {} };
+    all = { python: { pythonPath: s.pythonPath || undefined, analysis }, basedpyright: { analysis, disableOrganizeImports: false }, pyright: { disableOrganizeImports: false }, ty };
+  }
   if (!section) return all;
   let v = all;
   for (const k of section.split(".")) { v = v && v[k]; }
   return v === undefined ? null : v;
 }
-function rawSend(msg) {
+function rawSend(L, msg) {
   const sid = L.sid;
   if (msg.includes('"method":"initialize"')) {
     const m = JSON.parse(msg);
     if (m.method === "initialize") {
-      const name = decodeURIComponent(L.host.rootUri.split("/").pop() || "root");
-      m.params.workspaceFolders = [{ uri: L.host.rootUri, name }];
-      m.params.rootPath = decodeURIComponent(L.host.rootUri.replace(/^file:\/\//, ""));
+      const name = decodeURIComponent(H.host.rootUri.split("/").pop() || "root");
+      m.params.workspaceFolders = [{ uri: H.host.rootUri, name }];
+      m.params.rootPath = decodeURIComponent(H.host.rootUri.replace(/^file:\/\//, ""));
       m.params.capabilities.workspace = { ...(m.params.capabilities.workspace || {}), workspaceFolders: true };
       m.params.clientInfo = { name: "fastcode" };
+      if (L.lang === "typescript") m.params.initializationOptions = { preferences: TS_PREFS, hostInfo: "fastcode" };
       msg = JSON.stringify(m);
     }
   }
   L.fast = 20;
   L.sendQ = L.sendQ.then(async () => {
     if (!L.alive || sid !== L.sid) return;
-    const r = await fetch(L.host.api("/api/lsp/send", { sid }), { method: "POST", body: msg });
-    if (r.status === 410) { lost(sid); return; }
-    if (r.ok) deliver(await r.json());
+    const r = await fetch(H.host.api("/api/lsp/send", { sid, lang: L.lang }), { method: "POST", body: msg });
+    if (r.status === 410) { lost(L, sid); return; }
+    if (r.ok) deliver(L, await r.json());
   }).catch(() => {});
 }
-function lost(sid) {
+function lost(L, sid) {
   if (sid !== L.sid || !L.alive) return;
   L.alive = false;
-  setState("stopped", "The language server stopped.");
+  setState(L, "stopped", "The language server stopped.");
   if (L.client) L.client.disconnect();
 }
-async function pollLoop(sid) {
+async function pollLoop(L, sid) {
   while (L.alive && sid === L.sid) {
     try {
-      const r = await fetch(L.host.api("/api/lsp/recv", { sid, wait: 15 }));
-      if (r.status === 410) { lost(sid); return; }
+      const r = await fetch(H.host.api("/api/lsp/recv", { sid, wait: 15, lang: L.lang }));
+      if (r.status === 410) { lost(L, sid); return; }
       const msgs = r.ok ? await r.json() : [];
-      if (msgs.length) { deliver(msgs); L.fast = 20; }
+      if (msgs.length) { deliver(L, msgs); L.fast = 20; }
     } catch (_) {}
     const pending = L.client && L.client.requests && L.client.requests.length;
     const delay = pending || L.fast > 0 ? 30 : document.hidden ? 1500 : 250;
@@ -313,8 +352,21 @@ async function pollLoop(sid) {
     await new Promise(res => setTimeout(res, delay));
   }
 }
+/* Pull diagnostics (LSP 3.17): servers such as TypeScript's native one answer
+   textDocument/diagnostic instead of pushing publishDiagnostics, so the page asks after each
+   edit and hands the answer to the same path pushed diagnostics take. */
+const pulls = L => !!(L.client && L.client.serverCapabilities && L.client.serverCapabilities.diagnosticProvider);
+async function pullOne(L, uri) {
+  if (!pulls(L) || L.state !== "ready") return;
+  let res;
+  try { L.client.sync(); res = await L.client.request("textDocument/diagnostic", { textDocument: { uri } }); } catch (_) { return; }
+  if (!res || res.kind === "unchanged" || !L.client.workspace.getFile(uri)) return;
+  deliver(L, [{ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri, diagnostics: res.items || [] } }]);
+}
+function pullAll(L) { if (L.client && L.client.workspace) for (const f of L.client.workspace.files) pullOne(L, f.uri); }
+function schedulePull(L, delay) { if (!pulls(L)) return; clearTimeout(L.pullTimer); L.pullTimer = setTimeout(() => pullAll(L), delay); }
 class FcWorkspace extends Workspace {
-  constructor(client) { super(client); this.files = []; this.versions = Object.create(null); }
+  constructor(client, L) { super(client); this.L = L; this.files = []; this.versions = Object.create(null); }
   nextVersion(uri) { return this.versions[uri] = (this.versions[uri] ?? -1) + 1; }
   syncFiles() {
     const out = [];
@@ -323,6 +375,7 @@ class FcWorkspace extends Workspace {
       const changes = plugin.unsyncedChanges;
       if (!changes.empty) { out.push({ changes, file, prevDoc: file.doc }); file.doc = file.view.state.doc; file.version = this.nextVersion(file.uri); plugin.clear(); }
     }
+    if (out.length) schedulePull(this.L, 350);
     return out;
   }
   openFile(uri, languageId, view) {
@@ -331,6 +384,7 @@ class FcWorkspace extends Workspace {
     const file = { uri, languageId, version: this.nextVersion(uri), doc: view.state.doc, view, getView() { return this.view; } };
     this.files.push(file);
     this.client.didOpen(file);
+    if (pulls(this.L)) setTimeout(() => pullOne(this.L, uri), 50);
   }
   closeFile(uri, view) {
     const file = this.getFile(uri);
@@ -338,33 +392,52 @@ class FcWorkspace extends Workspace {
   }
   async requestFile(uri) {
     const open = this.getFile(uri); if (open) return open;
-    const text = await L.host.fetchText(uri);
+    const text = await H.host.fetchText(uri);
     if (text == null) return null;
-    return { uri, languageId: "python", version: 0, doc: Text.of(text.split("\n")), getView: () => null };
+    return { uri, languageId: languageIdOf(uri), version: 0, doc: Text.of(text.split("\n")), getView: () => null };
   }
-  async displayFile(uri) { return await L.host.displayUri(uri); }
+  async displayFile(uri) { return await H.host.displayUri(uri); }
 }
-export async function lspStart() {
+/* LSPClient.sync, except that changes to small files also go as edits rather than the whole text:
+   vtsls loses track of a small file after whole-text changes (tsserver then fails with "Bad line
+   number" and the server exits). */
+function incrementalSync() {
+  for (const { file, changes, prevDoc } of this.workspace.syncFiles()) {
+    for (const mapping of this.activeMappings || []) mapping.addChanges(file.uri, changes);
+    if (!this.supportSync) continue;
+    let contentChanges;
+    if (this.supportSync === 2) {
+      const pos = at => { const l = prevDoc.lineAt(at); return { line: l.number - 1, character: at - l.from }; };
+      contentChanges = [];
+      changes.iterChanges((fromA, toA, _fb, _tb, inserted) => contentChanges.push({ range: { start: pos(fromA), end: pos(toA) }, text: inserted.toString() }));
+      contentChanges.reverse();
+    } else contentChanges = [{ text: file.doc.toString() }];
+    this.notification("textDocument/didChange", { textDocument: { uri: file.uri, version: file.version }, contentChanges });
+  }
+}
+const highlightFor = name => /^py/.test(name) ? python().language : /^(ts|typescript|tsx)/.test(name) ? javascript({ typescript: true, jsx: /x/.test(name) }).language : /^(js|javascript|jsx)/.test(name) ? javascript({ jsx: true }).language : null;
+export async function lspStart(lang = "python") {
+  const L = conn(lang);
   if (L.state === "starting") return;
   L.alive = false;
-  setState("starting");
+  setState(L, "starting");
   let info;
   try {
-    const r = await fetch(L.host.api("/api/lsp/start") + "&server=" + encodeURIComponent(L.settings.server || ""), { method: "POST" });
+    const r = await fetch(H.host.api("/api/lsp/start", { lang }) + "&server=" + encodeURIComponent(L.settings.server || ""), { method: "POST" });
     info = await r.json();
-    if (!r.ok) { setState("missing", info.message || "cannot start"); return; }
-  } catch (e) { setState("stopped", String(e)); return; }
+    if (!r.ok) { setState(L, "missing", info.message || "cannot start"); return; }
+  } catch (e) { setState(L, "stopped", String(e)); return; }
   L.sid = info.sid; L.server = info.server; L.alive = true; L.sendQ = Promise.resolve();
-  const transport = { send: rawSend, subscribe: h => L.handlers.push(h), unsubscribe: h => { L.handlers = L.handlers.filter(x => x !== h); } };
+  const transport = { send: m => rawSend(L, m), subscribe: h => L.handlers.push(h), unsubscribe: h => { L.handlers = L.handlers.filter(x => x !== h); } };
   if (!L.client) {
     L.client = new LSPClient({
-      rootUri: L.host.rootUri, timeout: 20000,
-      workspace: c => new FcWorkspace(c),
+      rootUri: H.host.rootUri, timeout: 20000,
+      workspace: c => new FcWorkspace(c, L),
       sanitizeHTML: s => s.replace(/<(script|iframe|object|embed|style)[\s\S]*?<\/\1\s*>/gi, "").replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, ""),
-      highlightLanguage: name => /^py/.test(name) ? python().language : null,
+      highlightLanguage: highlightFor,
       notificationHandlers: {
-        "textDocument/publishDiagnostics": (client, params) => { L.diags.set(params.uri, params.diagnostics); if (L.onDiag) L.onDiag(params.uri, params.diagnostics); return false; },
-        "window/showMessage": (client, params) => { if (L.host.toast) L.host.toast(params.message); return true; },
+        "textDocument/publishDiagnostics": (client, params) => { L.diags.set(params.uri, params.diagnostics); if (H.onDiag) H.onDiag(params.uri, params.diagnostics); return false; },
+        "window/showMessage": (client, params) => { if (H.host.toast) H.host.toast(params.message); return true; },
         "window/logMessage": () => true,
       },
       unhandledNotification: () => {},
@@ -377,35 +450,47 @@ export async function lspStart() {
           rename: { prepareSupport: true }, typeDefinition: { linkSupport: false }, declaration: { linkSupport: false },
           completion: { completionItem: { snippetSupport: false, resolveSupport: { properties: ["documentation", "detail", "additionalTextEdits"] } } },
           publishDiagnostics: { relatedInformation: true, tagSupport: { valueSet: [1, 2] } },
-        }, workspace: { configuration: true, applyEdit: true, workspaceEdit: { documentChanges: true }, symbol: {}, didChangeConfiguration: { dynamicRegistration: false } },
+          diagnostic: { dynamicRegistration: false, relatedDocumentSupport: false },
+          formatting: { dynamicRegistration: false },
+        }, workspace: { configuration: true, applyEdit: true, workspaceEdit: { documentChanges: true }, symbol: {}, didChangeConfiguration: { dynamicRegistration: false }, diagnostics: { refreshSupport: true } },
           window: { showDocument: { support: true }, workDoneProgress: false } } },
       ],
     });
   }
   L.client.connect(transport);
-  pollLoop(L.sid);
-  try { await L.client.initializing; setState("ready", info.server); }
-  catch (e) { setState("stopped", "initialize failed: " + (e && e.message || e)); }
+  L.client.sync = incrementalSync;
+  pollLoop(L, L.sid);
+  try { await L.client.initializing; setState(L, "ready", info.server); pullAll(L); }
+  catch (e) { setState(L, "stopped", "initialize failed: " + (e && e.message || e)); }
 }
-export function lspConfigure(settings) {
+export function lspConfigure(settings, lang = "python") {
+  const L = conn(lang);
   L.settings = { ...L.settings, ...settings };
-  if (L.client && L.client.connected && L.state === "ready") L.client.notification("workspace/didChangeConfiguration", { settings: configFor("") });
+  if (L.client && L.client.connected && L.state === "ready") L.client.notification("workspace/didChangeConfiguration", { settings: configFor(L, "") });
 }
-export function lspRequest(method, params) {
-  if (!L.client || L.state !== "ready") return Promise.reject(new Error("The language server is not running"));
+export function lspRequest(method, params, lang) {
+  const L = connFor(params, lang);
+  if (!L || !L.client || L.state !== "ready") return Promise.reject(new Error("The language server is not running"));
   L.client.sync();
   return L.client.request(method, params);
 }
-export function lspNotify(method, params) { if (L.client && L.state === "ready") L.client.notification(method, params); }
-export const lspInfo = () => ({ state: L.state, server: L.server, diags: L.diags });
+export function lspNotify(method, params, lang) {
+  const L = connFor(params, lang);
+  if (L && L.client && L.state === "ready") { L.client.notification(method, params); if (method === "textDocument/didSave") schedulePull(L, 100); }
+}
+export const lspInfo = (lang = "python") => { const L = conn(lang); return { state: L.state, server: L.server, diags: L.diags, capabilities: L.client && L.client.serverCapabilities || {} }; };
+export const lspCan = (lang, cap) => { const L = LS[lang]; return !!(L && L.client && L.client.serverCapabilities && L.client.serverCapabilities[cap]); };
 
 /* ---------- completion: the server's items, resolved on pick so auto-imports arrive ---------- */
 const KIND = { 1: "text", 2: "method", 3: "function", 4: "function", 5: "property", 6: "variable", 7: "class", 8: "interface", 9: "namespace", 10: "property", 11: "keyword", 12: "constant", 13: "enum", 14: "keyword", 15: "text", 16: "constant", 17: "text", 18: "text", 19: "namespace", 20: "enum", 21: "constant", 22: "class", 23: "keyword", 24: "keyword", 25: "type" };
-async function pyCompletions(context) {
+/* Long lists (TypeScript offers every global) are cut to the items matching what was typed, in
+   order, before the first 400 are shown. */
+const fuzzy = (word, label) => { let i = 0; const w = word.toLowerCase(), l = label.toLowerCase(); for (const ch of l) if (ch === w[i]) i++; return i >= w.length; };
+async function lspCompletions(context) {
   const view = context.view, plugin = view && LSPPlugin.get(view);
-  if (!plugin || L.state !== "ready") return null;
-  const before = context.matchBefore(/[\w.]*$/);
-  const word = context.matchBefore(/\w*$/);
+  const L = plugin && Object.values(LS).find(c => c.client === plugin.client);
+  if (!plugin || !L || L.state !== "ready") return null;
+  const word = context.matchBefore(/[\w$]*$/);
   const trigger = context.state.sliceDoc(context.pos - 1, context.pos);
   if (!context.explicit && !(word && word.from < word.to) && trigger !== ".") return null;
   plugin.client.sync();
@@ -417,11 +502,12 @@ async function pyCompletions(context) {
     });
   } catch (_) { return null; }
   if (!res || context.aborted) return null;
-  const items = Array.isArray(res) ? res : res.items;
+  const typed = word ? word.text : "";
+  const items = (Array.isArray(res) ? res : res.items).filter(it => !typed || fuzzy(typed, it.filterText || it.label));
   const from = word ? word.from : context.pos;
   return {
     from,
-    validFor: res.isIncomplete ? undefined : /^\w*$/,
+    validFor: res.isIncomplete ? undefined : /^[\w$]*$/,
     options: items.slice(0, 400).map(item => ({
       label: item.label,
       detail: item.labelDetails && item.labelDetails.description ? item.labelDetails.description : (item.detail || ""),
@@ -468,11 +554,12 @@ function acceptShown(view) {
 }
 
 /* ---------- editors ---------- */
-const uriOf = path => L.host.uriOf(path);
+const uriOf = path => H.host.uriOf(path);
 export function create(opts) {
   const ro = new Compartment(), wrapC = new Compartment(), lspC = new Compartment(), langC = new Compartment();
   const lang = languageFor(opts.path);
-  const usesLsp = opts.lsp && isPython(opts.path);
+  const lspl = lspLang(opts.path), usesLsp = !!(opts.lsp && lspl), L = usesLsp ? conn(lspl) : null;
+  const pluginFor = () => L.client.plugin(uriOf(opts.path), languageIdOf(opts.path));
   const indent = /^\t/m.test(opts.text) ? "\t" : "    ";
   const exts = [
     lineNumbers(), gitGutter, gitField,
@@ -486,12 +573,12 @@ export function create(opts) {
     (!lang || lang.language instanceof StreamLanguage || isPython(opts.path) || /\.(ya?ml)$/i.test(opts.path)) ? foldService.of(indentFold) : [],
     ro.of(EditorState.readOnly.of(!!opts.readOnly)),
     wrapC.of(opts.wrap ? EditorView.lineWrapping : []),
-    autocompletion({ activateOnTyping: true, maxRenderedOptions: 80, icons: true, override: usesLsp ? [pyCompletions] : null }),
+    autocompletion({ activateOnTyping: true, maxRenderedOptions: 80, icons: true, override: usesLsp ? [lspCompletions] : null }),
     lintGutter(),
     keymap.of([
       { key: "Mod-k Mod-0", run: foldAll, preventDefault: true }, { key: "Mod-k Mod-j", run: unfoldAll, preventDefault: true },
       { key: "Mod-k Mod-[", run: foldCode }, { key: "Mod-k Mod-]", run: unfoldCode },
-      { key: "F12", run: v => (L.host.pushNav(), jumpToDefinition(v)), preventDefault: true },
+      { key: "F12", run: v => (H.host.pushNav(), jumpToDefinition(v)), preventDefault: true },
       { key: "Mod-F12", run: jumpToImplementation, preventDefault: true },
       { key: "Escape", run: closeReferencePanel },
       { key: "F8", run: nextDiagnostic }, { key: "Mod-Space", run: startCompletion },
@@ -499,7 +586,7 @@ export function create(opts) {
       ...closeBracketsKeymap, ...foldKeymap, ...completionKeymap,
       ...defaultKeymap.filter(b => b.key !== "Mod-Enter"), ...historyKeymap, indentWithTab,
     ]),
-    lspC.of(usesLsp && L.client ? L.client.plugin(uriOf(opts.path), "python") : []),
+    lspC.of(usesLsp && L.client ? pluginFor() : []),
     EditorView.updateListener.of(u => {
       if (u.docChanged && opts.onChange) opts.onChange(u);
       if ((u.selectionSet || u.docChanged) && opts.onCursor) {
@@ -513,7 +600,7 @@ export function create(opts) {
         if (!(e.ctrlKey || e.metaKey) || e.button !== 0 || !usesLsp) return false;
         const pos = view.posAtCoords({ x: e.clientX, y: e.clientY }); if (pos == null) return false;
         e.preventDefault();
-        L.host.pushNav();
+        H.host.pushNav();
         view.dispatch({ selection: { anchor: pos } });
         jumpToDefinition(view);
         return true;
@@ -528,14 +615,14 @@ export function create(opts) {
   ];
   const view = new EditorView({ parent: opts.parent, state: EditorState.create({ doc: opts.text, extensions: exts }) });
   const ed = {
-    view, path: opts.path, usesLsp,
     getText: () => view.state.doc.toString(),
     setText(text) { view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } }); },
     setReadOnly(on) { if (view.state.readOnly !== on) view.dispatch({ effects: ro.reconfigure(EditorState.readOnly.of(on)) }); },
     isReadOnly: () => view.state.readOnly,
     setWrap(on) { view.dispatch({ effects: wrapC.reconfigure(on ? EditorView.lineWrapping : []) }); },
+    view, path: opts.path, usesLsp, lang: lspl,
     lspOn: usesLsp && !!L.client,
-    attachLsp() { if (usesLsp && L.client && !this.lspOn) { this.lspOn = true; view.dispatch({ effects: lspC.reconfigure(L.client.plugin(uriOf(opts.path), "python")) }); } },
+    attachLsp() { if (usesLsp && L.client && !this.lspOn) { this.lspOn = true; view.dispatch({ effects: lspC.reconfigure(pluginFor()) }); } },
     detachLsp() { this.lspOn = false; view.dispatch({ effects: lspC.reconfigure([]) }); },
     /* replaces the text with the smallest change, keeping the cursor and scroll */
     replaceMinimal(next) {
@@ -615,6 +702,6 @@ function ctrlLink(view, e) {
 function clearLink(view) { if (view._fcLink) { view._fcLink = false; view.dispatch({ effects: linkLayer.set.of(Decoration.none) }); } }
 addEventListener("keyup", e => { if (e.key === "Control" || e.key === "Meta") for (const v of document.querySelectorAll(".cm-editor")) { const ev = EditorView.findFromDOM(v); if (ev) clearLink(ev); } });
 
-export function init(host) { L.host = host; L.onDiag = host.onDiagnostics; L.onState = host.onLspState; }
+export function init(host) { H.host = host; H.onDiag = host.onDiagnostics; H.onState = host.onLspState; }
 export const commands = { completionStatus, acceptCompletion, renameSymbol, jumpToDefinition, jumpToTypeDefinition, jumpToDeclaration, jumpToImplementation, findReferences, foldAll, unfoldAll, foldCode, unfoldCode, startCompletion, nextDiagnostic, toggleComment };
 export { EditorView };

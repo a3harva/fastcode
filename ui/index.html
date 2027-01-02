@@ -657,7 +657,7 @@ i.sev-error { background: var(--err); } i.sev-warning { background: var(--mark-a
   <dt><kbd>Ctrl</kbd><kbd>B</kbd> <kbd>I</kbd> <kbd>K</kbd></dt><dd>Bold, italic, link (Markdown preview)</dd>
   <dt><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>R</kbd></dt><dd>PR view: this branch against a base</dd>
   <dt><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>[</kbd> <kbd>]</kbd></dt><dd>Fold / unfold (Ctrl+K Ctrl+0 / J: all)</dd>
-  <dt><kbd>F12</kbd> · <kbd>Ctrl</kbd>+click</dt><dd>Go to definition (Python)</dd>
+  <dt><kbd>F12</kbd> · <kbd>Ctrl</kbd>+click</dt><dd>Go to definition (Python, TypeScript, JavaScript)</dd>
   <dt><kbd>Shift</kbd><kbd>F12</kbd></dt><dd>Find all references</dd>
   <dt><kbd>Alt</kbd><kbd>←</kbd> <kbd>→</kbd></dt><dd>Back / forward after a jump</dd>
   <dt><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>O</kbd> · <kbd>Ctrl</kbd><kbd>T</kbd></dt><dd>Symbol in file · in project (or Ctrl+P then #)</dd>
@@ -1200,7 +1200,7 @@ async function save(t, force = false, manual = false) {
   if (!t || !WRITABLE(t.kind)) return true;
   clearTimeout(t.saveTimer);
   if (t.saving) await t.saving;
-  if (manual && S.formatOnSave && isPy(t.path) && t.cm && CODE_VIEWS.includes(t.view) && !t.formatting) { t.formatting = true; await formatDocument(t, true); t.formatting = false; }
+  if (manual && S.formatOnSave && FCE.lspLang(t.path) && t.cm && CODE_VIEWS.includes(t.view) && !t.formatting) { t.formatting = true; await formatDocument(t, true); t.formatting = false; }
   const text = currentText(t);
   if (text === t.savedText && !force) { t.dirty = false; drawTabs(); setSaveState(t, "saved"); return true; }
   const job = (async () => {
@@ -1268,7 +1268,7 @@ function codeEditor(t) {
   const ed = FCE.create({
     parent: el, path: t.path, text: t.text.replace(/\r\n/g, "\n"), readOnly: true,
     wrap: document.body.classList.contains("word-wrap"),
-    lsp: !t.external || isPy(t.path),
+    lsp: !t.external || !!FCE.lspLang(t.path),
     onChange() { if (!t.cmLoading && !t.external) markEdited(t); },
     onCursor(line, col) { t.curLine = line; t.curCol = col; if (t === S.active) updateStatus(t); cursorWork(t); },
     onJump() {},
@@ -1277,6 +1277,7 @@ function codeEditor(t) {
   });
   t.cm = ed;
   t.cmEl = el;
+  if (ed.usesLsp) ensureLanguageServer(ed.lang);
   return ed;
 }
 async function buildCode(t, view) {
@@ -2285,8 +2286,16 @@ $("#palette-list").addEventListener("click", e => { const el = e.target.closest(
 $("#palette-wrap").addEventListener("mousedown", e => { if (e.target.id === "palette-wrap") closePalette(); });
 
 
-/* ---------- language intelligence (Python, through the language server) ---------- */
-const LSP = { on: localStorage.getItem("fastcode.lsp") !== "0", state: "off", server: "", detail: "", envs: null, python: "", diags: new Map() };
+/* ---------- language intelligence (Python, TypeScript/JavaScript, through language servers) ---------- */
+/* One server per language; `langs` holds each one's state. LSP.state / LSP.server read the
+   active file's language (Python when no such file is open). */
+const LSP = { on: localStorage.getItem("fastcode.lsp") !== "0", langs: {}, envs: null, python: "", diags: new Map(), inited: false };
+const LANG_NAME = { python: "Python", typescript: "TypeScript" };
+const lspOf = lang => LSP.langs[lang] || (LSP.langs[lang] = { state: "off", server: "", detail: "" });
+const langOfTab = t => t && FCE.lspLang(t.path);
+const activeLang = () => langOfTab(S.active);
+for (const k of ["state", "server", "detail"]) Object.defineProperty(LSP, k, { get: () => lspOf(activeLang() || "python")[k] });
+const serverKey = lang => lang === "python" ? "fastcode.server" : "fastcode.server." + lang;
 const uriOf = path => path.startsWith("/") ? "file://" + encodeURI(path) : "file://" + encodeURI(S.root + "/" + path);
 function pathOfUri(uri) {
   let p = decodeURIComponent(uri.replace(/^file:\/\//, ""));
@@ -2295,7 +2304,7 @@ function pathOfUri(uri) {
 }
 const inProject = p => !p.startsWith("/");
 /* Library code (installed packages, type stubs) opens read-only, even inside the project's venv. */
-const isLibrary = p => !inProject(p) || /(^|\/)(site-packages|dist-packages|typeshed-fallback|\.venv|venv)\//.test(p);
+const isLibrary = p => !inProject(p) || /(^|\/)(site-packages|dist-packages|typeshed-fallback|\.venv|venv|node_modules)\//.test(p);
 function envKey() { return "fastcode.python:" + S.root; }
 
 /* the host object the editor bundle calls back into */
@@ -2318,22 +2327,29 @@ const HOST = {
   async applyWorkspaceEdit(edit) { return applyWorkspaceEdit(edit); },
   pushNav,
   onDiagnostics(uri, list) { LSP.diags.set(uri, list); paintProblems(); },
-  onLspState(state, detail) {
-    LSP.state = state; LSP.detail = detail;
-    if (state === "ready") { LSP.server = detail; for (const t of S.tabs) if (t.cm) t.cm.attachLsp(); }
-    if (state === "stopped") for (const t of S.tabs) if (t.cm) t.cm.detachLsp();
+  onLspState(lang, state, detail) {
+    const l = lspOf(lang);
+    l.state = state; l.detail = detail;
+    if (state === "ready") { l.server = detail; for (const t of S.tabs) if (t.cm && t.cm.lang === lang) t.cm.attachLsp(); }
+    if (state === "stopped") for (const t of S.tabs) if (t.cm && t.cm.lang === lang) t.cm.detachLsp();
     paintLangStatus();
+    if (state === "ready" && S.active && S.active.cm && S.active.cm.lang === lang) paintCrumbs(S.active);
   },
 };
 
-async function startLanguageServer() {
+/* Starts `lang`'s server; a language's server starts when its first file opens. */
+async function startLanguageServer(lang = "python") {
   if (!LSP.on) return;
-  HOST.rootUri = "file://" + encodeURI(S.root);
-  FCE.init(HOST);
-  await loadEnvs();
-  FCE.lspConfigure({ pythonPath: LSP.python, typeCheckingMode: localStorage.getItem("fastcode.typecheck") || "standard", server: localStorage.getItem("fastcode.server") || "" });
-  await FCE.lspStart();
+  if (!LSP.inited) { HOST.rootUri = "file://" + encodeURI(S.root); FCE.init(HOST); LSP.inited = true; }
+  lspOf(lang).state = "starting"; paintLangStatus();
+  if (lang === "python") {
+    await loadEnvs();
+    FCE.lspConfigure({ pythonPath: LSP.python, typeCheckingMode: localStorage.getItem("fastcode.typecheck") || "standard" }, lang);
+  }
+  FCE.lspConfigure({ server: localStorage.getItem(serverKey(lang)) || "" }, lang);
+  await FCE.lspStart(lang);
 }
+function ensureLanguageServer(lang) { if (lang && LSP.on && lspOf(lang).state === "off") startLanguageServer(lang); }
 async function loadEnvs(force) {
   if (LSP.envs && !force) return LSP.envs;
   try { LSP.envs = (await getJSON("/api/pyenvs")).envs; } catch (_) { LSP.envs = []; }
@@ -2346,9 +2362,9 @@ function currentEnv() { return (LSP.envs || []).find(e => e.path === LSP.python)
 function setPython(path) {
   LSP.python = path;
   localStorage.setItem(envKey(), path);
-  FCE.lspConfigure({ pythonPath: path });
+  FCE.lspConfigure({ pythonPath: path }, "python");
   // ty reads the interpreter only when it starts.
-  if (isTy() && LSP.state === "ready") restartLanguageServer();
+  if (isTy() && lspOf("python").state === "ready") restartLanguageServer("python");
   paintLangStatus();
   const e = currentEnv();
   toast("Python interpreter: " + (e ? `${e.version} (${e.name})` : path));
@@ -2356,22 +2372,23 @@ function setPython(path) {
 
 /* status bar: interpreter, server state, problem counts */
 function paintLangStatus() {
-  const t = S.active, py = t && isPy(t.path);
+  const t = S.active, lang = langOfTab(t), py = lang === "python", l = lspOf(lang || "python");
   const envBtn = $("#st-env"), lspBtn = $("#st-lsp"), probBtn = $("#st-problems");
   if (!envBtn) return;
   envBtn.hidden = !py;
   const e = currentEnv();
   envBtn.textContent = e ? `Python ${e.version} (${e.name})` : LSP.envs && !LSP.envs.length ? "No Python found" : "Python";
   envBtn.title = e ? `${e.path}\n${e.kind} · click to choose another interpreter` : "Choose a Python interpreter";
-  lspBtn.hidden = !py;
-  const label = { off: "Language server off", starting: "Starting…", ready: LSP.server.replace(/-langserver$/, ""), missing: "No language server", stopped: "Language server stopped" }[LSP.state] || LSP.state;
-  lspBtn.textContent = (LSP.state === "ready" ? "● " : LSP.state === "starting" ? "◌ " : "○ ") + label;
-  lspBtn.dataset.state = LSP.state;
-  lspBtn.title = LSP.state === "ready" ? "Python language server is running. Click for options." : (LSP.detail || "Click for options");
+  lspBtn.hidden = !lang;
+  const label = { off: "Language server off", starting: "Starting…", ready: l.server.replace(/-langserver$/, ""), missing: "No language server", stopped: "Language server stopped" }[l.state] || l.state;
+  lspBtn.textContent = (l.state === "ready" ? "● " : l.state === "starting" ? "◌ " : "○ ") + label;
+  lspBtn.dataset.state = l.state;
+  lspBtn.dataset.lang = lang || "";
+  lspBtn.title = l.state === "ready" ? `${LANG_NAME[lang] || ""} language server is running. Click for options.` : (l.detail || "Click for options");
   let errs = 0, warns = 0;
   for (const list of LSP.diags.values()) for (const d of list) { if ((d.severity || 1) === 1) errs++; else if (d.severity === 2) warns++; }
   probBtn.innerHTML = `<span class="pe">⊗ ${errs}</span> <span class="pw">⚠ ${warns}</span>`;
-  probBtn.hidden = !LSP.diags.size && !py;
+  probBtn.hidden = !LSP.diags.size && !lang;
 }
 
 /* ---------- interpreter picker and server menu, reusing the palette ---------- */
@@ -2384,22 +2401,32 @@ async function pickPython() {
   items.push({ label: "Enter interpreter path…", detail: "", text: "enter path", run: () => { const p = prompt("Path to a Python interpreter:", LSP.python); if (p) { if (!LSP.envs.some(e => e.path === p)) LSP.envs.push({ path: p, version: "?", kind: "custom", name: baseOf(dirOf(dirOf(p))) || p, prefix: "" }); setPython(p); } } });
   setCustomItems(items);
 }
-const isTy = () => LSP.server === "ty";
-const SERVERS = [["", "automatic (ty, then basedpyright, then pyright)"], ["ty", "ty"], ["basedpyright-langserver", "basedpyright"], ["pyright-langserver", "pyright"]];
-function restartLanguageServer() { LSP.diags.clear(); paintProblems(); LSP.on = true; localStorage.setItem("fastcode.lsp", "1"); startLanguageServer(); }
+const isTy = () => lspOf("python").server === "ty";
+/* the servers each language can run, in the order the automatic choice tries them (lsp.blood) */
+const SERVERS = {
+  python: [["", "automatic (ty, then basedpyright, then pyright)"], ["ty", "ty"], ["basedpyright-langserver", "basedpyright"], ["pyright-langserver", "pyright"]],
+  typescript: [["", "automatic (tsc 7, then tsgo, vtsls, typescript-language-server)"], ["tsc", "tsc (TypeScript 7)"], ["tsgo", "tsgo"], ["vtsls", "vtsls"], ["typescript-language-server", "typescript-language-server"]],
+};
+function restartLanguageServer(lang) {
+  lang = lang || activeLang() || "python";
+  for (const u of [...LSP.diags.keys()]) if (FCE.lspLang(u) === lang) LSP.diags.delete(u);
+  paintProblems(); LSP.on = true; localStorage.setItem("fastcode.lsp", "1"); startLanguageServer(lang);
+}
 function lspMenu() {
+  const lang = activeLang() || "python", py = lang === "python";
   openPalette("custom");
-  $("#palette-input").placeholder = "Python language server…";
-  const tc = localStorage.getItem("fastcode.typecheck") || "standard", pick = localStorage.getItem("fastcode.server") || "";
+  $("#palette-input").placeholder = LANG_NAME[lang] + " language server…";
+  const tc = localStorage.getItem("fastcode.typecheck") || "standard", pick = localStorage.getItem(serverKey(lang)) || "";
   const items = [
-    { label: "Restart language server", text: "restart", run: restartLanguageServer },
+    { label: "Restart language server", text: "restart", run: () => restartLanguageServer(lang) },
     { label: LSP.on ? "Turn language server off" : "Turn language server on", text: "toggle off on", run: () => { LSP.on = !LSP.on; localStorage.setItem("fastcode.lsp", LSP.on ? "1" : "0"); toast("Reload the page to apply"); } },
-    { label: "Select Python interpreter…", text: "interpreter python env", run: pickPython },
-    ...SERVERS.map(([id, name]) => ({ label: `Server: ${name}`, text: "server use " + name, cur: id === pick, run: () => { localStorage.setItem("fastcode.server", id); restartLanguageServer(); toast("Starting " + name.replace(/ \(.*/, "") + "…"); } })),
+    ...(py ? [{ label: "Select Python interpreter…", text: "interpreter python env", run: pickPython }] : []),
+    ...SERVERS[lang].map(([id, name]) => ({ label: `Server: ${name}`, text: "server use " + name, cur: id === pick, run: () => { localStorage.setItem(serverKey(lang), id); restartLanguageServer(lang); toast("Starting " + name.replace(/ \(.*/, "") + "…"); } })),
     // ty has no strictness levels (its rules are set in ty.toml / pyproject.toml), so only pyright servers get this.
-    ...(isTy() ? [] : ["off", "basic", "standard", "strict"]).map(m => ({ label: `Type checking: ${m}`, text: "type checking " + m, cur: m === tc, run: () => { localStorage.setItem("fastcode.typecheck", m); FCE.lspConfigure({ typeCheckingMode: m }); toast("Type checking: " + m); } })),
+    ...(!py || isTy() ? [] : ["off", "basic", "standard", "strict"]).map(m => ({ label: `Type checking: ${m}`, text: "type checking " + m, cur: m === tc, run: () => { localStorage.setItem("fastcode.typecheck", m); FCE.lspConfigure({ typeCheckingMode: m }, "python"); toast("Type checking: " + m); } })),
     { label: S.inlays ? "Hide inlay type hints" : "Show inlay type hints", text: "inlay hints types", run: () => { S.inlays = !S.inlays; localStorage.setItem("fastcode.inlays", S.inlays ? "1" : "0"); for (const t of S.tabs) refreshInlays(t); } },
     { label: S.formatOnSave ? "Turn format on save off" : "Turn format on save on", text: "format on save", run: () => { S.formatOnSave = !S.formatOnSave; localStorage.setItem("fastcode.fmtsave", S.formatOnSave ? "1" : "0"); toast("Format on save " + (S.formatOnSave ? "on" : "off")); } },
+    ...(py ? [] : [{ label: "Server info", text: "server info version", run: () => toast(`${LANG_NAME[lang]}: ${lspOf(lang).server || "not running"}`) }]),
   ];
   setCustomItems(items);
 }
@@ -2504,7 +2531,7 @@ function previewEdit(edit, title) {
 }
 
 /* ---------- code actions: quick fixes, organize imports ---------- */
-async function codeActions(t, only) {
+async function codeActions(t, only, quiet) {
   if (!t || !t.cm || !t.cm.usesLsp) return;
   const sel = t.cm.selection();
   const range = { start: t.cm.toLsp(sel.from), end: t.cm.toLsp(sel.to) };
@@ -2515,7 +2542,7 @@ async function codeActions(t, only) {
   actions = (actions || []).filter(a => !a.disabled);
   if (only) {
     const a = actions[0];
-    if (!a) { toast("Nothing to do"); return; }
+    if (!a) { if (!quiet) toast("Nothing to do"); return; }
     await runAction(a); return;
   }
   openPalette("custom");
@@ -2526,11 +2553,17 @@ async function runAction(a) {
   if (a.edit) await applyWorkspaceEdit(a.edit);
   else if (!a.command && a.data) { try { const r = await FCE.lspRequest("codeAction/resolve", a); if (r.edit) await applyWorkspaceEdit(r.edit); } catch (_) {} }
   const cmd = a.command && typeof a.command === "object" ? a.command : a.command ? a : null;
-  if (cmd && cmd.command) { try { await FCE.lspRequest("workspace/executeCommand", { command: cmd.command, arguments: cmd.arguments }); } catch (e) { toast(e.message); } }
+  if (cmd && cmd.command) { try { await FCE.lspRequest("workspace/executeCommand", { command: cmd.command, arguments: cmd.arguments }, activeLang()); } catch (e) { toast(e.message); } }
 }
 async function organizeImports(t) {
   if (!t || !t.cm || !t.cm.usesLsp) return;
   if (t.view !== "edit") enterEdit(t);
+  if (t.cm.lang !== "python") {
+    // typescript-language-server's "organize" only sorts; its separate action drops unused imports
+    if (lspOf(t.cm.lang).server === "typescript-language-server") await codeActions(t, ["source.removeUnusedImports"], true);
+    await codeActions(t, ["source.organizeImports"]);
+    return;
+  }
   if (isTy()) {   // ty has no organize-imports action; ruff's isort rules do the job
     const r = await postJSON("/api/format", { path: t.path, python: LSP.python, mode: "imports" }, t.cm.getText());
     if (!r.ok || !r.json.ok) { toast(r.json.message || "Organize imports failed"); return; }
@@ -2542,14 +2575,29 @@ async function organizeImports(t) {
   catch (e) { await codeActions(t, ["source.organizeImports"]); }
 }
 
-/* ---------- formatting (ruff or black) ---------- */
+/* ---------- formatting (ruff or black for Python; the language server for the others) ---------- */
 async function formatDocument(t, quiet) {
-  if (!t || !t.cm || !isPy(t.path) || t.external) return false;
+  if (!t || !t.cm || t.external) return false;
+  if (t.cm.lang && t.cm.lang !== "python") return formatWithServer(t, quiet);
+  if (!isPy(t.path)) return false;
   const r = await postJSON("/api/format", { path: t.path, python: LSP.python }, t.cm.getText());
   if (!r.ok || !r.json.ok) { if (!quiet) toast(r.json.message || "Format failed"); return false; }
   if (t.view !== "edit" && !quiet) enterEdit(t);
   if (t.cm.replaceMinimal(r.json.text)) { t.editedIn = t.editedIn || "edit"; markEdited(t); if (!quiet) toast("Formatted with " + r.json.tool); }
   else if (!quiet) toast("Already formatted (" + r.json.tool + ")");
+  return true;
+}
+
+async function formatWithServer(t, quiet) {
+  if (!FCE.lspCan(t.cm.lang, "documentFormattingProvider")) { if (!quiet) toast("This language server cannot format"); return false; }
+  const before = t.cm.getText();
+  let edits;
+  try { edits = await FCE.lspRequest("textDocument/formatting", { textDocument: { uri: uriOf(t.path) }, options: { tabSize: 2, insertSpaces: !/^\t/m.test(before) } }); }
+  catch (e) { if (!quiet) toast("Format failed: " + e.message); return false; }
+  if (t.view !== "edit" && !quiet) enterEdit(t);
+  if (edits && edits.length) t.cm.applyLspEdits(edits, "format");
+  if (t.cm.getText() !== before) { t.editedIn = t.editedIn || "edit"; markEdited(t); if (!quiet) toast("Formatted with " + lspOf(t.cm.lang).server); }
+  else if (!quiet) toast("Already formatted");
   return true;
 }
 
@@ -2559,7 +2607,7 @@ function cursorWork(t) {
   t.cursorTimer = setTimeout(() => { highlightSymbol(t); paintCrumbs(t); }, 180);
 }
 async function highlightSymbol(t) {
-  if (!t.cm || !t.cm.usesLsp || LSP.state !== "ready") return;
+  if (!t.cm || !t.cm.usesLsp || lspOf(t.cm.lang).state !== "ready") return;
   const head = t.cm.head(), w = t.cm.wordAt(head);
   if (!w) { t.cm.setHighlights([]); return; }
   try {
@@ -2570,7 +2618,7 @@ async function highlightSymbol(t) {
 }
 async function refreshInlays(t) {
   if (!t.cm) return;
-  if (!S.inlays || !t.cm.usesLsp || LSP.state !== "ready") { t.cm.setInlays([]); return; }
+  if (!S.inlays || !t.cm.usesLsp || lspOf(t.cm.lang).state !== "ready") { t.cm.setInlays([]); return; }
   const n = t.cm.lines();
   try {
     const hints = await FCE.lspRequest("textDocument/inlayHint", { textDocument: { uri: uriOf(t.path) }, range: { start: { line: 0, character: 0 }, end: { line: n, character: 0 } } });
@@ -2603,7 +2651,7 @@ async function documentSymbols(t) {
 async function paintCrumbs(t) {
   if (t !== S.active) return;
   const bar = $("#crumbs");
-  if (!t.cm || !t.cm.usesLsp || LSP.state !== "ready" || !CODE_VIEWS.includes(t.view)) { bar.hidden = true; return; }
+  if (!t.cm || !t.cm.usesLsp || lspOf(t.cm.lang).state !== "ready" || !CODE_VIEWS.includes(t.view)) { bar.hidden = true; return; }
   const syms = await documentSymbols(t);
   const line = t.curLine || 1;
   const chain = syms.filter(s => s.start <= line && s.end >= line && [5, 6, 9, 12, 23, 11, 10].includes(s.kind)).sort((a, b) => a.depth - b.depth);
@@ -2620,7 +2668,7 @@ $("#crumbs").addEventListener("click", e => {
 async function symbolPalette(scope, inline) {
   const t = S.active;
   if (inline) { P.symbolQuery = null; }
-  if (scope === "doc" && (!t || !t.cm || !t.cm.usesLsp)) { toast("Outline needs a Python file and the language server"); return; }
+  if (scope === "doc" && (!t || !t.cm || !t.cm.usesLsp)) { toast("Outline needs a Python, TypeScript or JavaScript file and its language server"); return; }
   if (!inline) {
     openPalette("custom");
     $("#palette-input").placeholder = scope === "doc" ? "Go to symbol in " + baseOf(t.path) + "…" : "Go to symbol in project…";
@@ -2634,7 +2682,7 @@ async function symbolPalette(scope, inline) {
   const symQuery = async q => {
     if (!q) return [{ label: "Type a symbol name (class, function, variable)…", text: "", run: () => {} }];
     let res = [];
-    try { res = await FCE.lspRequest("workspace/symbol", { query: q }) || []; } catch (e) { return [{ label: esc(e.message), text: "", run: () => {} }]; }
+    try { res = await FCE.lspRequest("workspace/symbol", { query: q }, activeLang()) || []; } catch (e) { return [{ label: esc(e.message), text: "", run: () => {} }]; }
     return res.slice(0, 200).map(s => {
       const p = pathOfUri(s.location.uri), r = s.location.range;
       return { label: `<i class="si si-${s.kind}">${SYMBOL_ICON[s.kind] || "•"}</i>${esc(s.name)}`, detail: (s.containerName ? s.containerName + " · " : "") + p + ":" + (r.start.line + 1), text: s.name, run: () => jumpTo(p, r.start.line + 1, r.start.character + 1) };
@@ -3179,7 +3227,6 @@ addEventListener("keydown", e => {
   if (target) await openFile(target);
   if (!S.tabs.length) showEmpty();
   if (localStorage.getItem("fastcode.mode:" + S.root) === "pr") setMode("pr");
-  startLanguageServer();
 })();
 
 </script>
