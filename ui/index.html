@@ -841,7 +841,12 @@ function setTheme(t, remember = true) {
   if (!themeInfo(t)) t = "github-dark";
   document.documentElement.dataset.theme = t;
   if (remember) localStorage.setItem("fastcode.theme", t);
-  try { for (const x of TERMS) x.h.setTheme(termTheme()); for (const x of AG.terms.values()) x.h.setTheme(termTheme()); } catch (_) { /* terminals not set up yet */ }
+  try {
+    const f = termFont();
+    for (const x of TERMS) { x.h.setTheme(termTheme()); if (x.h.term.options.fontSize !== f.size || x.h.term.options.fontFamily !== f.family) { x.h.setFont(f.family, f.size); x.h.fit(); } }
+    for (const x of AG.terms.values()) { x.h.setTheme(termTheme()); x.sized = ""; }
+    if (AG.open) agDrawStage();
+  } catch (_) { /* terminals not set up yet */ }
 }
 function applyConfig(cfg) {
   CFG.cfg = cfg; CFG.version = cfg.version;
@@ -2927,6 +2932,8 @@ function termTheme() {
   const cs = getComputedStyle(document.documentElement), v = n => cs.getPropertyValue(n).trim();
   const dark = cs.colorScheme !== "light", info = themeInfo(document.documentElement.dataset.theme), own = {};
   for (const p of (info && info.terminal) || []) own[p.key] = p.value; // the theme's "terminal" colours, defaults filled in by the server
+  const ts = CFG.cfg && CFG.cfg.settings && CFG.cfg.settings.terminal;
+  for (const p of (ts && ts.colors) || []) own[p.key] = p.value; // settings.json "terminal": a Windows Terminal scheme and "colors"
   return {
     background: v("--bg"), foreground: v("--fg"), cursor: v("--accent-fg") || v("--fg"), cursorAccent: v("--bg"), selectionBackground: dark ? "rgba(56,139,253,.35)" : "rgba(9,105,218,.2)",
     black: dark ? "#484f58" : "#24292f", red: dark ? "#ff7b72" : "#cf222e", green: dark ? "#3fb950" : "#116329", yellow: dark ? "#d29922" : "#4d2d00",

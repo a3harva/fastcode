@@ -12,7 +12,7 @@ Config folder: `~/.config/fastcode`
 
 | File | Purpose |
 |---|---|
-| `settings.json` | `{"theme": "<id>", "fontFamily": "...", "fontSize": 14}` |
+| `settings.json` | `{"theme": "<id>", "fontFamily": "...", "fontSize": 14, "terminal": {...}}` |
 | `themes/<id>.json` | your themes; `<id>` is lowercase letters, digits, `-`, `_` |
 | `custom.css` | extra CSS for anything themes can't do, applied last |
 
@@ -55,6 +55,27 @@ editor `bg`, the status bar and tab strip `bg2`, borders `line`).
 
 In `settings.json`: `"fontFamily": ""Fira Code", monospace"` (a CSS font list) and
 `"fontSize": 14` (code font size in px, 8 to 40). Keep the other keys as they are.
+
+## Terminal font and colours
+
+Both kinds of terminal (the bottom panel and the Agents view) use the code font at 13px and
+the theme's `"terminal"` colours. To change that, add a `"terminal"` object to
+`settings.json`; every key is optional:
+
+    "terminal": {
+      "fontFamily": "Cascadia Mono, monospace",
+      "fontSize": 14,
+      "colors": { "background": "#0c0c0c", "red": "#c50f1f" },
+      "scheme": "One Half Dark",
+      "schemeFile": "<path to Windows Terminal's settings.json>"
+    }
+
+- `fontSize`: 6 to 40 px. `colors`: the same keys as a theme's `"terminal"` (below).
+- `scheme` + `schemeFile`: use a colour scheme defined in the `"schemes"` list of Windows
+  Terminal's `settings.json` (its built-in schemes are not in that file; copy one there
+  first). `colors` still wins over the scheme. Windows Terminal keeps the file in
+  `%LOCALAPPDATA%\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json`;
+  under WSL, give its path through the Windows drive mount.
 
 ## Anything else
 

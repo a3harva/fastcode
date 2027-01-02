@@ -96,12 +96,27 @@ pub struct Theme {
     terminal: Vec<Pair>
 }
 
+/// `settings.json` `"terminal"`: the font and colours of both kinds of terminal (the bottom
+/// panel and the Agents view). Unset means: the code font at 13px and the theme's palette.
+@derive(std.Json)
+pub struct TermSettings {
+    font_family: str = ""
+    font_size: u64 = 0
+    /// A Windows Terminal colour scheme name, looked up in `scheme_file`.
+    scheme: str = ""
+    /// Windows Terminal's `settings.json` (for example under `/mnt/c/Users/...` in WSL).
+    scheme_file: str = ""
+    /// The final colour overrides: the scheme's colours, then `"colors"`, over the theme's.
+    colors: Vec<Pair> = []
+}
+
 /// `settings.json`.
 @derive(std.Json)
 pub struct Settings {
     theme: str = ""
     font_family: str = ""
     font_size: u64 = 0
+    terminal: TermSettings = TermSettings {}
 }
 
 /// Everything the page needs from the config folder.
@@ -476,13 +491,129 @@ pub fn parse_settings(path: str, text: str, mut errors: Vec<str>) -> Settings {
                     let n = if f.value.kind()? == .Number { f.value.as_u64() ?? 0 } else { 0 }
                     if n < 8 || n > 40 { errors.push("$path: fontSize: must be a whole number of pixels from 8 to 40") } else { s.font_size = n }
                 }
+                "terminal" => s.terminal = parse_term_settings(f.value, path, mut errors)?
                 "$$schema" => {}
-                _ => errors.push("$path: unknown setting \"$key\" (known: theme, fontFamily, fontSize)")
+                _ => errors.push("$path: unknown setting \"$key\" (known: theme, fontFamily, fontSize, terminal)")
             }
         }
     }
     if r is .Err(b) { errors.push(bad_json(path, b, text)) }
     s
+}
+
+priv fn font_family_ok(v: str) -> bool {
+    !v.is_empty() && !has_css_breakout(v.replace("\"", "").replace("'", ""))
+}
+
+/// Reads `"terminal": {"fontFamily", "fontSize", "colors", "scheme", "schemeFile"}`.
+priv fn parse_term_settings(c: std.json.Cursor, path: str, mut errors: Vec<str>) -> TermSettings fails { std.json.Bad } {
+    let t = TermSettings {}
+    if c.kind()? != .Object {
+        errors.push("$path: terminal: must be an object such as {\"fontSize\": 14}")
+        return t
+    }
+    let it = c
+    while it.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        match key {
+            "fontFamily" => {
+                let v = if f.value.kind()? == .Str { f.value.as_str()? } else { "" }
+                if font_family_ok(v) { t.font_family = v } else { errors.push("$path: terminal.fontFamily: must be a CSS font list such as \"Cascadia Mono\", monospace") }
+            }
+            "fontSize" => {
+                let n = if f.value.kind()? == .Number { f.value.as_u64() ?? 0 } else { 0 }
+                if n < 6 || n > 40 { errors.push("$path: terminal.fontSize: must be a whole number of pixels from 6 to 40") } else { t.font_size = n }
+            }
+            "scheme" => {
+                if f.value.kind()? == .Str { t.scheme = f.value.as_str()? } else { errors.push("$path: terminal.scheme: must be a colour scheme name") }
+            }
+            "schemeFile" => {
+                if f.value.kind()? == .Str { t.scheme_file = f.value.as_str()? } else { errors.push("$path: terminal.schemeFile: must be a path to Windows Terminal's settings.json") }
+            }
+            "colors" => read_color_object(f.value, path, "terminal", true, mut t.colors, mut errors)?
+            _ => errors.push("$path: terminal.$key: unknown key (known: fontFamily, fontSize, colors, scheme, schemeFile)")
+        }
+    }
+    if !t.scheme.is_empty() && t.scheme_file.is_empty() {
+        errors.push("$path: terminal.scheme: also set \"schemeFile\" to Windows Terminal's settings.json")
+    }
+    t
+}
+
+/// Drops `//` and `/* */` comments (outside strings) and trailing commas, which Windows
+/// Terminal's settings.json may contain.
+pub fn strip_jsonc(text: str) -> str { jsonc_pass(jsonc_pass(text, false), true) }
+
+/// One pass of `strip_jsonc`: comments, or (`commas`) trailing commas.
+priv fn jsonc_pass(text: str, commas: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    let in_str = false
+    while i < n {
+        let b = text.byte(i)
+        if in_str {
+            out.push_byte(b)
+            if b == '\\' && i + 1 < n { out.push_byte(text.byte(i + 1)); i += 2; continue }
+            if b == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if b == '"' { in_str = true; out.push_byte(b); i += 1; continue }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            while i < n && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(text.byte(i) == '*' && text.byte(i + 1) == '/') { i += 1 }
+            i += 2
+            continue
+        }
+        if commas && b == ',' {
+            // a trailing comma: the next non-space byte closes the object or array
+            let j = i + 1
+            while j < n && (text.byte(j) == ' ' || text.byte(j) == '\n' || text.byte(j) == '\r' || text.byte(j) == '\t') { j += 1 }
+            if j < n && (text.byte(j) == '}' || text.byte(j) == ']') { i += 1; continue }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The terminal colours of the Windows Terminal scheme `name` in that program's settings.json
+/// text (`"schemes": [{"name": ..., "background": ..., "purple": ...}]`), in fastcode's keys.
+pub fn windows_terminal_scheme(text: str, name: str, mut errors: Vec<str>) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let r = try {
+        let clean = strip_jsonc(text)
+        let root = std.json.Cursor.new(std.bytes.of_str(clean))
+        let found = false
+        let it = root
+        while it.next_field()? is .Some(f) {
+            if f.key_str()? != "schemes" || f.value.kind()? != .Array { continue }
+            let arr = f.value
+            while arr.next_elem()? is .Some(item) {
+                if item.kind()? != .Object { continue }
+                let fields: Vec<Pair> = []
+                let fi = item
+                while fi.next_field()? is .Some(g) {
+                    if g.value.kind()? == .Str { fields.push(Pair { key: g.key_str()?, value: g.value.as_str()? }) }
+                }
+                if lookup(fields, "name") is .Some(n) && n == name {
+                    found = true
+                    for p in fields {
+                        let key = if p.key == "purple" { "magenta" } else if p.key == "brightPurple" { "brightMagenta" } else if p.key == "cursorColor" { "cursor" } else { p.key.clone() }
+                        if is_terminal_key(key) && color_problem(p.value, false) is .None { set_pair(mut out, key, p.value) }
+                    }
+                }
+            }
+        }
+        if !found { errors.push("settings.json: terminal.scheme: no scheme \"$name\" in terminal.schemeFile (only schemes defined in that file can be used)") }
+    }
+    if r is .Err(_) { errors.push("settings.json: terminal.schemeFile: not valid JSON") }
+    out
 }
 
 /// CSS for the font settings.
@@ -543,6 +674,19 @@ pub fn load_config(dir: str, page: str) -> UserConfig needs { std.sys.Fs } {
         stamp.push_str("settings\0")
         stamp.push_str(text)
         settings = parse_settings("settings.json", text, mut errors)
+    }
+    // the terminal colours: a Windows Terminal scheme, then the explicit "colors" over it
+    if !settings.terminal.scheme.is_empty() && !settings.terminal.scheme_file.is_empty() {
+        let own = settings.terminal.colors.clone()
+        match read_small(settings.terminal.scheme_file) {
+            .Some(wt) => {
+                stamp.push_str("\0scheme\0")
+                stamp.push_str(wt)
+                settings.terminal.colors = windows_terminal_scheme(wt, settings.terminal.scheme, mut errors)
+            }
+            .None => errors.push("settings.json: terminal.schemeFile: cannot read ${settings.terminal.scheme_file}")
+        }
+        for p in own { set_pair(mut settings.terminal.colors, p.key, p.value) }
     }
     let theme_dir = std.path.join(dir, "themes")
     let names: Vec<str> = []
