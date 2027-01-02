@@ -75,7 +75,7 @@ than this terminal" area. So whenever an agent terminal is shown again, focused,
 gets focus, the page sends `t` to the terminal server, which finds fastcode's own tmux client
 by its process id (`list-clients -F '#{client_pid} #{client_name}'`) and runs
 `switch-client -c <client> -t =<session>`, which makes that client the latest. At most once
-every half second; keystrokes count by themselves.
+every half second (a click always); keystrokes count by themselves.
 
 Earlier builds attached with the client flag `ignore-size` and gave the xterm your own
 terminal's exact size. That left an empty strip beside the terminal whenever the sizes
