@@ -584,7 +584,7 @@ body.agents .main-top-bar-spacer { display: none; }
 .ag-st.working .lbl { color: var(--ag-work); }
 .ag-st.waiting .lbl { color: var(--fg); }
 .ag-st.exited .lbl { color: var(--faint); }
-.ag-card .last { margin-top: 5px; font: 11px var(--mono); color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ag-card .last { margin-top: 5px; font: 11px/15px var(--mono); color: var(--dim); overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; word-break: break-word; }
 .ag-card .r3 { display: flex; gap: 5px; margin-top: 7px; flex-wrap: wrap; }
 .ag-chip { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 10px; padding: 0 7px; line-height: 17px; color: var(--dim); white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .ag-chip.br { color: var(--gi); }
@@ -3177,7 +3177,7 @@ function agDraw() {
       <div class="r1"><span class="tl" title="${esc(a.tool)}">${AG_TOOL[a.tool] || "▸"}</span><span class="nm">${esc(a.name)}</span><span class="age">${age}</span></div>
       <div class="acts"><button class="ag-ibtn" data-act="hide" title="${a.status === "exited" ? "Dismiss" : "Mark completed (hide); tmux is not touched"}">${AG_SVG.eye}</button><button class="ag-ibtn danger" data-act="kill" title="${a.status === "exited" ? "Dismiss" : "Kill tmux session"}">${AG_SVG.x}</button></div>
       <div class="ag-st ${a.status}">${agStIcon(a.status)}<span class="lbl">${AG_LABEL[a.status]}</span><span>· ${esc(a.tool)}${age ? " · " + age : ""}</span></div>
-      <div class="last">${esc(a.last || " ")}</div>
+      <div class="last" title="${esc(a.last)}">${esc(a.last.length > 84 ? "…" + a.last.slice(-83).trimStart() : a.last || " ")}</div>
       <div class="r3"><span class="ag-chip wt" title="${esc(wt.path)}">${esc(wt.chip)}</span><span class="ag-chip br" title="${a.ahead ? a.ahead + " commits ahead of " + esc(j.base) : ""}">${esc(agBranch(a))}</span></div>
     </div>`;
   }).join("") || `<div class="ag-note">${j && j.error ? esc(j.error) : "No agents running in this folder or its worktrees."}</div>`;
