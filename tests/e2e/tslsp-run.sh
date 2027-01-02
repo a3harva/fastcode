@@ -19,6 +19,9 @@ if [ "${1:-}" = typescript-language-server ]; then
     ln -s "$work/ts5/node_modules/typescript" "$work/tsfix/node_modules/typescript"
 fi
 log="$work/tslsp-server.log"
+# a private config folder, so the tests never touch the real ~/.config/fastcode
+FASTCODE_CONFIG_DIR="$work/tslsp-config"; export FASTCODE_CONFIG_DIR
+rm -rf "$FASTCODE_CONFIG_DIR"
 "$repo/fastcode" --no-open --port 0 "$work/tsfix" >"$log" 2>&1 &
 pid=$!
 trap 'kill $pid 2>/dev/null || true' EXIT
