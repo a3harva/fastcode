@@ -173,5 +173,11 @@ show <id>` prints a theme's final colours.
   `parse_settings` (or a new file read in `load_config`), pass it to the page in `UserConfig`,
   apply it in `applyConfig` in `ui/index.html`, add a `fastcode` subcommand in
   `customize_cli.blood` if it needs one, and a section to the guide.
+- `"terminal"` in `settings.json` is `TermSettings` in `customize.blood`: `load_config` resolves
+  a Windows Terminal scheme (`windows_terminal_scheme`, which reads that program's JSON with
+  comments) and puts the final colours in `settings.terminal.colors`; the page applies them in
+  `termTheme` and the font in `termFont`, for the bottom panel and the Agents view alike.
+- `agents.json` holds the agents marked completed in the Agents view (see
+  [agents.md](agents.md)); it is not part of `load_config`.
 - Tests: `customize_tests.blood` (parsing, validation, loading) and
   `tests/e2e/customize-run.sh` (the browser side).

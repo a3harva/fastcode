@@ -48,6 +48,13 @@ See [Memory](#memory) for how this was measured.
   picked from a search box (fuzzy, or type any ref), and **Fetch** (top right) runs
   `git fetch --all --prune` so remote branches are current. J/K step between
   files, `[`/`]` between hunks, V marks the current file viewed.
+- **Agents view** (the Agents button, or Ctrl+Shift+A): the AI coding agents (pi, Claude Code,
+  Codex, aider, opencode, Gemini CLI) running in tmux in this folder or any git worktree of the
+  same repository. A card per agent shows whether it is working or waiting for you, its last
+  line of output, and its worktree and branch (+N commits vs main). Clicking a card shows the
+  agent's real tmux session in the centre, exactly as it looks in your own terminal, and you can
+  type into it. The eye marks an agent completed (tmux is not touched); the x kills its tmux
+  session after a confirm. See [Agents](#agents) and [docs/agents.md](docs/agents.md).
 - **Files**: New file (the + button), and **Delete** from the right-click menu in the tree or
   the Del key on the selected file or folder. Deleted files go to the system Trash
   (`~/.local/share/Trash`, the same one your file manager uses), so they can be restored.
@@ -85,10 +92,11 @@ pages pick up changes within 2 seconds.
 
 | File | Purpose |
 |---|---|
-| `settings.json` | `{"theme": "gruvbox-dark", "fontFamily": "\"Fira Code\", monospace", "fontSize": 14}` |
+| `settings.json` | `{"theme": "gruvbox-dark", "fontFamily": "\"Fira Code\", monospace", "fontSize": 14}`, plus an optional `"terminal"` section (font, colours, a Windows Terminal scheme) |
 | `themes/<id>.json` | your themes: `name`, `type` (dark/light), `extends` (optional), `colors`, `terminal` |
 | `custom.css` | any other CSS, applied last |
 | `AGENTS.md` | instructions for AI agents, written by fastcode on start |
+| `agents.json` | agents marked completed in the Agents view |
 
 ```
 fastcode theme list                         # * marks the selected theme
@@ -107,6 +115,34 @@ Gruvbox" or "make the sidebar darker". The agent is pointed to the instructions 
 `FASTCODE_CONFIG_DIR`, `FASTCODE_GUIDE` and `FASTCODE_BIN` variables that fastcode's terminal
 sets. The full reference, with every colour, is [docs/customize.md](docs/customize.md).
 
+## Agents
+
+The Agents view manages AI coding agents that run in tmux. It lists every tmux pane whose
+folder is the project or one of its git worktrees (`git worktree list`) and that runs an agent:
+`pi`, `claude`, `codex`, `aider`, `opencode` or `gemini`, directly, as a child of the pane's
+shell, or as the script `node`/`python` runs. Agents in other folders are not shown.
+
+```
+tmux new -s search-perf -c ~/src/app-wt/search pi      # shows up as "search-perf"
+tmux set -t search-perf @fastcode_name "File search"   # optional: a nicer card name
+```
+
+- **Cards** (right): working agents (recent output, or pi's `Working` / Claude's `esc to
+  interrupt` on screen) and agents waiting for input (quiet), waiting ones first; the last
+  meaningful line of the pane; worktree and branch chips. The view polls every 2 seconds, only
+  while it is open. An agent whose session ends stays as *exited* until dismissed.
+- **Terminal** (centre): the real tmux session in xterm.js, with the agent's own UI and your
+  tmux status bar. While your own terminal is attached to that session, fastcode takes its
+  exact size (scaling the font to fit) and never resizes the window; otherwise it fills the
+  centre and tmux follows it. Leaving the view only detaches.
+- **Eye**: marks the agent completed and moves it to **Completed agents** at the bottom
+  (collapsed). Stored in `agents.json` in the config folder, per session name and creation time.
+  The eye in the Completed list brings it back.
+- **x**: after a confirm, `tmux kill-session`. Its worktree and branch are kept.
+
+Keys in the view: ↑/↓ (or J/K) pick a card, Enter focuses its terminal, Ctrl+Shift+A goes back
+to the code. Details, the status rules and the tmux sizing choice: [docs/agents.md](docs/agents.md).
+
 ## Keys
 
 | Keys | Action |
@@ -122,6 +158,7 @@ sets. The full reference, with every colour, is [docs/customize.md](docs/customi
 | Alt+← / Alt+→ | Back / forward after a jump when the cursor is in code and there is jump history; otherwise previous / next tab |
 | `[` `]` | Previous / next hunk in a diff |
 | Ctrl+Shift+R | PR view on/off |
+| Ctrl+Shift+A | Agents view on/off; ↑/↓ pick an agent there |
 | F12 / Ctrl+click, Shift+F12 | Go to definition, find references (Python, TypeScript, JavaScript) |
 | Ctrl+Shift+O, Ctrl+P then `#` | Symbol in file, symbol in project (Ctrl+T too, where the browser allows it) |
 | F2, Ctrl+., Ctrl+Space | Rename, quick fix, autocomplete |
@@ -206,6 +243,7 @@ tests/e2e/tslsp-run.sh [tsc|tsgo|vtsls|typescript-language-server]
                       # TypeScript/JavaScript language feature tests (needs the server)
 tests/e2e/term-run.sh # terminal tests: vim, less, top, tmux, python, claude, pi when installed
 tests/e2e/customize-run.sh  # user themes, settings and live reload from a temporary config folder
+tests/e2e/agents-run.sh     # Agents view, with fake agents on a private tmux server (needs tmux)
 tools/search-bench.sh FOLDER [BINARY]  # time Ctrl+P and search in files on a project (docs/search.md)
 (cd web && npm install)   # only to change the editor bundle
 ```
@@ -218,7 +256,10 @@ another server from [docs/typescript.md](docs/typescript.md).
 The server listens on 127.0.0.1 only, every API call needs the random token printed in the
 URL, and paths can't leave the folder you opened. The terminal's WebSocket port is also
 127.0.0.1 only and needs the same token, and it only accepts connections from the editor's own
-page (checked with the `Origin` header), so other websites can't open a shell.
+page (checked with the `Origin` header), so other websites can't open a shell. An agent
+terminal (`tmux=<session>`) only attaches to a session name made of letters, digits, `-` and
+`_` that `tmux list-sessions` lists; nothing from the URL is ever run as a command. The x only
+kills sessions that are agents of the opened folder.
 
 ## License
 
