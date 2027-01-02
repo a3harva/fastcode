@@ -147,7 +147,9 @@ test "last line skips the input box, spinners, prompts and rules" {
     assert last_line(SHELL_SCREEN) == "ok 12 passed"
     assert last_line("") == ""
     let long = "x".repeat(300)
-    assert last_line(long).len() < 170
+    assert last_line(long).len() < 170 && last_line(long).starts_with("…")
+    assert last_line("intro\n\nThe commit is on branch fix/x, made by the agent in its worktree. It used the\nidentity configured in this demo repository, and I\ndidn't push it.\n──────\n> \n") == "The commit is on branch fix/x, made by the agent in its worktree. It used the identity configured in this demo repository, and I didn't push it."
+    assert last_line("done\n✻ Churned for 11s · done 8:23 PM\n") == "done"
 }
 
 test "agents are built only for this project's worktrees, never fastcode's own sessions" {

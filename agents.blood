@@ -334,7 +334,8 @@ pub fn is_busy_line(line: str) -> bool {
 priv fn is_prompt_line(t: str) -> bool {
     if t.is_empty() { return true }
     for p in ["❯", ">", "$", "%", "#", "›", "> ", "❯ "] { if t == p { return true } }
-    t.starts_with("? for shortcuts") || t.starts_with("Elapsed ")
+    // also Claude's idle summary (`✻ Churned for 11s`) and hints
+    t.starts_with("? for shortcuts") || t.starts_with("Elapsed ") || t.starts_with("✻ ") || t.starts_with("⏵⏵ ")
 }
 
 /// The screen's last ~`tail` lines.
@@ -382,11 +383,27 @@ pub fn last_line(screen: str) -> str {
         j -= 1
         let t = lines[j].trim()
         if is_chrome(t) || is_busy_line(t) || is_prompt_line(t) { continue }
-        if t.len() <= 160 { return t }
-        let end = t.floor_char_boundary(157)
-        let v: view str = t[0..end]
-        let s = v.to_owned()
-        s.push("…")
+        // Agents wrap their own text: join the lines above that look wrapped (at least 60% of the
+        // widest text line, on a screen at least 60 wide) into one, up to 4 lines, and keep its end.
+        let width: u64 = 0
+        for l in lines { if !is_chrome(l) { width = std.num.max(width, l.trim().len()) } }
+        let parts: Vec<str> = [t]
+        let k = j
+        while k > 0 && parts.len() < 4 {
+            let up = lines[k - 1].trim()
+            if up.is_empty() || is_chrome(up) || is_busy_line(up) || is_prompt_line(up) { break }
+            if width < 60 || up.len() * 10 < width * 6 { break }
+            parts.push(up)
+            k -= 1
+        }
+        let text = ""
+        let m = parts.len()
+        while m > 0 { m -= 1; if !text.is_empty() { text.push(" ") }; text.push(parts[m]) }
+        if text.len() <= 160 { return text }
+        let start = text.floor_char_boundary(text.len() - 157)
+        let tail: view str = text[start..]
+        let s = "…"
+        s.push(tail.trim_start())
         return s
     }
     ""
