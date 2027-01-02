@@ -77,6 +77,8 @@ pub struct Agent {
     tool: str
     /// `working`, `waiting` or `exited`.
     status: str
+    /// Whether the screen shows a busy marker (working is then certain, not just recent output).
+    busy: bool
     /// Unix time of the window's last output.
     activity: u64
     last: str
@@ -345,15 +347,16 @@ pub fn agent_status(screen: str, quiet_secs: u64, dead: bool) -> str {
 pub fn last_line(screen: str) -> str {
     let lines = tail_lines(screen, 40)
     let n = lines.len()
-    // The bottom block (input box, spinner, status rows) is the cluster of chrome lines nearest
-    // the bottom: rules and box edges at most 4 lines apart, starting in the last 12 lines.
+    // The bottom block (input box, spinner, notices, status rows) is the cluster of chrome lines
+    // nearest the bottom: rules and box edges in the last 12 lines, at most 5 lines apart (so a
+    // short notice boxed between two rules, like pi's, belongs to it).
     let cut = n
     let i = n
     while i > 0 {
         i -= 1
         let chrome = is_chrome(lines[i]) || is_busy_line(lines[i])
-        if chrome && (cut == n && n - i <= 12 || cut != n && cut - i <= 4) { cut = i }
-        if cut != n && cut - i > 4 { break }
+        if chrome && n - i <= 12 && (cut == n || cut - i <= 5) { cut = i }
+        if cut != n && cut - i > 5 { break }
         if cut == n && n - i > 12 { break }
     }
     let j = cut
@@ -407,7 +410,7 @@ pub fn build_agents(root: str, own_pid: u64, self_session: str, worktrees: [Work
         out.push(Agent {
             key: key.clone(), session: p.session.clone(), name: if p.name.is_empty() { p.session.clone() } else { p.name.clone() },
             created: p.created, pane: p.pane.clone(), window: p.window.clone(), pid: p.pid, tool,
-            status: if p.dead { "exited" } else { "waiting" }, activity: p.activity, last: "", path: p.path.clone(),
+            status: if p.dead { "exited" } else { "waiting" }, busy: false, activity: p.activity, last: "", path: p.path.clone(),
             worktree: w.path.clone(), main_checkout: wi == 0, branch: w.branch.clone(), ahead: 0,
             hidden: hidden.contains(key), viewers, is_self: !self_session.is_empty() && p.session == self_session,
         })
@@ -427,6 +430,7 @@ pub fn apply_details(mut agents: Vec<Agent>, now: u64, text: str) {
                     let quiet = if now > agents[i].activity { now - agents[i].activity } else { 0 }
                     agents[i].last = last_line(parts[1])
                     agents[i].status = agent_status(parts[1], quiet, agents[i].status == "exited")
+                    agents[i].busy = screen_busy(parts[1])
                 }
             }
         } else if parts.len() == 3 && parts[0].trim() == "ahead" {

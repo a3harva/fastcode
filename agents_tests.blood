@@ -158,7 +158,7 @@ test "agents are built only for this project's worktrees, never fastcode's own s
     assert agents[1].name == "Nice name" && agents[1].tool == "codex" && !agents[1].main_checkout && agents[1].branch == "feat/x" && agents[1].hidden
     assert agents[1].key == "b@11" && agents[1].is_self && !agents[0].is_self
     apply_details(mut agents, 100, "%1\0${PI_WORKING}\u{1e}%2\0${PI_WAITING}\u{1e}ahead\0/src/app-wt/feature\0 3\n\u{1e}")
-    assert agents[0].status == "working" && agents[1].status == "waiting"
+    assert agents[0].status == "working" && agents[1].status == "waiting" && agents[0].busy && !agents[1].busy
     assert agents[1].ahead == 3 && agents[0].ahead == 0
     sort_agents(mut agents)
     assert agents[0].session == "b"
@@ -178,6 +178,11 @@ test "tmux flags and session names" {
 test "an agent terminal is asked for with tmux=" {
     let u = parse_upgrade("GET /term?t=abc&tmux=my-agent&cols=133&rows=37 HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\nOrigin: http://127.0.0.1:1")
     assert u.ok && u.tmux == "my-agent" && u.cols == 133u16 && u.rows == 37u16
+}
+
+test "a short notice boxed in rules above the input box is not the last line" {
+    let screen = "intro\n\n──────────\n> task\n\n Should it say \"Goodbye\" or \"See you\"?\n──────────\n Package Updates Available\n Run pi update\n Packages:\n - pi-background\n──────────\n\n──────────\n~/x (main)\n↑1 ↓2\n"
+    assert last_line(screen) == "Should it say \"Goodbye\" or \"See you\"?"
 }
 
 test "last line ignores rules further up in the scrollback" {
