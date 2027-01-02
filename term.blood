@@ -72,6 +72,8 @@ priv struct Sess {
     dead: bool = false
     /// An agent terminal (a tmux client): it ends when its page goes away.
     tmux: bool = false
+    /// The tmux session an agent terminal shows.
+    tmux_name: str = ""
 }
 
 /// A parsed WebSocket upgrade request.
@@ -147,6 +149,8 @@ pub enum Control {
     Resize { cols: u16, rows: u16 },
     Ack { n: u64 },
     Kill,
+    /// `t`: an agent terminal takes over the window size (becomes tmux's latest client).
+    TakeOver,
     Unknown,
 }
 
@@ -163,6 +167,7 @@ pub fn parse_control(msg: str) -> Control {
         return Control.Ack { n: std.num.parse_u64(body) ?? 0 }
     }
     if msg == "k" { return Control.Kill }
+    if msg == "t" { return Control.TakeOver }
     Control.Unknown
 }
 
@@ -212,6 +217,38 @@ pub fn tmux_attach_args(prefix: [str], session: str) -> Vec<str> {
     a.push("-t")
     a.push("=$session")
     a
+}
+
+/// Makes fastcode's tmux client (the one whose process is `pid`) the window's latest client, so
+/// with `window-size latest` the window takes fastcode's size even while other terminals are
+/// attached: `switch-client -c <client> -t <session>` counts as using it. Runs when an agent
+/// terminal is shown or focused (the page sends `t`), not per keystroke (keys count anyway).
+priv fn tmux_take_over(prefix: [str], session: str, pid: u64) needs { std.sys.Process } {
+    let list: Vec<str> = []
+    for p in prefix { list.push(p.clone()) }
+    for w in ["list-clients", "-F", "#{client_pid} #{client_name}"] { list.push(w.clone()) }
+    let out = run_tmux(list) ?? return
+    for line in out.lines() {
+        let sp = line.find(" ") ?? continue
+        if (std.num.parse_u64(line[0..sp]) ?? 0) != pid { continue }
+        let name: view str = line[sp + 1..]
+        let sw: Vec<str> = []
+        for p in prefix { sw.push(p.clone()) }
+        for w in ["switch-client", "-c", name.to_owned(), "-t", "=$session"] { sw.push(w.clone()) }
+        let _ = run_tmux(sw)
+        return
+    }
+}
+
+priv fn run_tmux(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let argv: Vec<str> = ["tmux"]
+    for a in args { argv.push(a.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 5 * 1000 * 1000 * 1000
+    let out = std.sys.Process.run(cmd) catch { _ => return .None }
+    .Some(out.stdout.clone())
 }
 
 /// Whether `tmux list-sessions` lists exactly this session.
@@ -375,9 +412,9 @@ priv fn conn_readable(mut c: Conn, cfg: TermConfig, mut poll: std.sys.Poller, mu
                 let fd = p.wait_handle().as_raw_fd() ?? -1i32
                 let _ = try std.os.fcntl_nonblocking(fd, true)
                 std.Vec.push_linear<pty.Pty>(mut ptys, move p)
-                sess.push(Sess { id, fd, scroll: std.bytes.Bytes.new(), inq: std.bytes.Bytes.new(), tmux: true })
+                sess.push(Sess { id, fd, scroll: std.bytes.Bytes.new(), inq: std.bytes.Bytes.new(), tmux: true, tmux_name: u.tmux.clone() })
                 c.sess = id
-                return conn_frames(mut c, mut poll, mut sess, mut ptys)
+                return conn_frames(mut c, cfg.tmux, mut poll, mut sess, mut ptys)
             }
             let vars: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "fastcode")]
             for kv in cfg.env { vars.push(kv.clone()) }
@@ -399,11 +436,11 @@ priv fn conn_readable(mut c: Conn, cfg: TermConfig, mut poll: std.sys.Poller, mu
             c.sess = id
         }
     }
-    conn_frames(mut c, mut poll, mut sess, mut ptys)
+    conn_frames(mut c, cfg.tmux, mut poll, mut sess, mut ptys)
 }
 
 /// Handles the whole WebSocket frames read so far.
-priv fn conn_frames(mut c: Conn, mut poll: std.sys.Poller, mut sess: Vec<Sess>, mut ptys: Vec<pty.Pty>) needs { std.os.Libc, std.sys.Poll, pty.PtySys } {
+priv fn conn_frames(mut c: Conn, prefix: [str], mut poll: std.sys.Poller, mut sess: Vec<Sess>, mut ptys: Vec<pty.Pty>) needs { std.os.Libc, std.sys.Poll, pty.PtySys, std.sys.Process } {
     loop {
         match http.ws_decode_frame(c.rx.view_of(), MAX_FRAME) {
             .Incomplete => break
@@ -434,6 +471,12 @@ priv fn conn_frames(mut c: Conn, mut poll: std.sys.Poller, mut sess: Vec<Sess>, 
                             }
                         }
                         .Kill => { let _ = try pty.Pty.signal(mut ptys[si], pty.Signal.Hangup) }
+                        .TakeOver => {
+                            if sess[si].tmux {
+                                let pid = pty.Pty.process_id(ptys[si]).raw().to_u64()
+                                tmux_take_over(prefix, sess[si].tmux_name, pid)
+                            }
+                        }
                         .Unknown => {}
                     }
                 }
@@ -622,5 +665,6 @@ test "control messages parse" {
     assert parse_control("r0x99999") is .Resize { cols: 2u16, rows: 1000u16 }
     assert parse_control("a65536") is .Ack { n: 65536 }
     assert parse_control("k") is .Kill
+    assert parse_control("t") is .TakeOver
     assert parse_control("rxx") is .Unknown
 }

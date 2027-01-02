@@ -104,7 +104,7 @@ pub struct TermSettings {
     font_size: u64 = 0
     /// A Windows Terminal colour scheme name, looked up in `scheme_file`.
     scheme: str = ""
-    /// Windows Terminal's `settings.json` (for example under `/mnt/c/Users/...` in WSL).
+    /// Windows Terminal's `settings.json` (under WSL, reached through the Windows drive mount).
     scheme_file: str = ""
     /// The final colour overrides: the scheme's colours, then `"colors"`, over the theme's.
     colors: Vec<Pair> = []

@@ -66,6 +66,15 @@ can leak and the status bar shows your session's real name. With tmux's default
 use the Agents view, your own terminal's again when you type there. Both agents redraw on the
 change.
 
+With several terminals on one session (your own, a second fastcode page), tmux's "latest" is
+the client that last attached, typed or changed size. A fastcode page that only *shows* or
+focuses a kept terminal would do none of these, and tmux would draw its dotted "window smaller
+than this terminal" area. So whenever an agent terminal is shown again, focused, or the page
+gets focus, the page sends `t` to the terminal server, which finds fastcode's own tmux client
+by its process id (`list-clients -F '#{client_pid} #{client_name}'`) and runs
+`switch-client -c <client> -t =<session>`, which makes that client the latest. At most once
+every half second; keystrokes count by themselves.
+
 Earlier builds attached with the client flag `ignore-size` and gave the xterm your own
 terminal's exact size. That left an empty strip beside the terminal whenever the sizes
 differed, and tmux 3.4 ignores `ignore-size` clients altogether whenever any normal client is
@@ -79,6 +88,10 @@ is fastcode's child). That count is what the kill confirmation warns about.
 **Switching** between agents keeps the four most recently viewed terminals attached and
 hidden. Measured in `tests/e2e/agents-run.sh`: a first open takes about 130–350 ms (load the
 xterm, attach, first redraw), and switching back to a kept one about 80–120 ms.
+
+**Server gone.** If fastcode stops, or restarts (which gives it a new token), an open page
+shows "fastcode stopped" or "This page's session has ended" instead of going quiet. The agents
+in tmux keep running either way.
 
 **Detaching.** Leaving the view, closing the page or dropping the WebSocket hangs up the tmux
 client (the terminal server sends SIGHUP to the pty instead of keeping it, as it does for

@@ -3,7 +3,7 @@
 import { chromium } from "playwright";
 import { execFileSync } from "child_process";
 import { readFileSync, existsSync } from "fs";
-const [url, sock, root, cfgDir, bin] = process.argv.slice(2);
+const [url, sock, root, cfgDir, bin, serverPid] = process.argv.slice(2);
 const tm = (...a) => { try { return execFileSync("tmux", ["-L", sock, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); } catch (_) { return ""; } };
 const sessions = () => tm("list-sessions", "-F", "#{session_name}").split("\n").filter(Boolean);
 const b = await chromium.launch();
@@ -99,6 +99,31 @@ const back = Date.now() - t0;
 console.log(`switch times: first open ${firstOpen} ms, another agent ${secondOpen} ms, back to a kept one ${back} ms`);
 check("switching back to a kept terminal is quick", back < 500, back);
 
+/* two fastcode pages on the same session: the one in use takes the window size */
+const page2 = await b.newPage({ viewport: { width: 1100, height: 700 } });
+await page2.goto(url, { waitUntil: "domcontentloaded" });
+await page2.waitForFunction(() => S.root && S.termPort);
+await page2.evaluate(() => setMode("agents"));
+await page2.waitForFunction(() => document.querySelectorAll("#ag-cards .ag-card").length >= 3);
+await page2.locator("#ag-cards .ag-card", { has: page2.locator(".nm", { hasText: /^ag-main$/ }) }).click();
+const fills2 = () => page2.evaluate(() => { const x = AG.terms.get(AG.sel); if (!x) return { ok: false }; const t = x.h.term, sc = x.h.screenSize(), W = x.pane.clientWidth, H = x.pane.clientHeight; return { ok: W - sc.w >= 0 && H - sc.h >= 0 && W - sc.w < sc.w / t.cols + 1 && H - sc.h < sc.h / t.rows + 1, cols: t.cols, rows: t.rows }; });
+await waitFor(async () => (await fills2()).ok);
+const p2 = await fills2();
+check("a second fastcode page on the same session takes the window", await waitFor(async () => winOf("ag-main") === `${p2.cols}x${p2.rows - 1}`), `${JSON.stringify(p2)} vs ${winOf("ag-main")}`);
+await card("Docs writer").click(); await sleep(300);
+await card("ag-main").click();
+f = await fills();
+check("switching back to it takes the window size back (no dotted area)", await waitFor(async () => winOf("ag-main") === `${f.cols}x${f.rows - 1}`), `${JSON.stringify(f)} vs ${winOf("ag-main")}`);
+await page2.bringToFront();
+await page2.evaluate(() => { document.activeElement && document.activeElement.blur(); AG.terms.get(AG.sel).h.focus(); });
+check("focusing the other page's terminal takes it over again", await waitFor(async () => winOf("ag-main") === `${p2.cols}x${p2.rows - 1}`), winOf("ag-main"));
+await page.bringToFront();
+await page.keyboard.type("x");
+check("typing takes it back too", await waitFor(async () => winOf("ag-main") === `${f.cols}x${f.rows - 1}`), winOf("ag-main"));
+await page.keyboard.press("Backspace");
+await page2.close();
+check("closing the second page leaves one fastcode client", await waitFor(async () => flagsOf("ag-main").length === 2), flagsOf("ag-main"));
+
 /* the eye: mark completed, persistently, and back */
 await card("Docs writer").hover();
 await card("Docs writer").locator("[data-act=hide]").click();
@@ -185,6 +210,18 @@ await waitFor(async () => ourClients().length === 1);
 await page.close();
 check("closing the page detaches too", await waitFor(async () => ourClients().length === 0), ourClients());
 check("sessions are exactly the test's", JSON.stringify(sessions().sort()) === JSON.stringify(["ag-out", "ag-shell", "ag-two"]), sessions());
+
+/* a page with an old token, and a stopped server, say so */
+const stale = await b.newPage();
+await stale.goto(url.replace(/t=[0-9a-f]+/, "t=0000"), { waitUntil: "domcontentloaded" });
+check("a stale token shows 'session has ended'", await stale.waitForSelector("#gone:not([hidden])", { timeout: 5000 }).then(() => true, () => false) && (await stale.textContent("#gone")).includes("session has ended"));
+await stale.close();
+const live = await b.newPage();
+await live.goto(url, { waitUntil: "domcontentloaded" });
+await live.waitForFunction(() => S.root);
+process.kill(+serverPid);
+check("a stopped server shows 'fastcode stopped' instead of a stuck page", await live.waitForSelector("#gone:not([hidden])", { timeout: 9000 }).then(() => true, () => false) && (await live.textContent("#gone")).includes("fastcode stopped"));
+await live.close();
 
 check("no page errors", errs.length === 0, errs.join("\n"));
 await b.close();

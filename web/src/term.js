@@ -91,6 +91,7 @@ export function create(parent, opts) {
     resize(cols, rows) { if (cols !== term.cols || rows !== term.rows) term.resize(cols, rows); },
     proposed() { try { return fit.proposeDimensions() || null; } catch (_) { return null; } },
     screenSize() { const el = term.element && term.element.querySelector(".xterm-screen"); return el ? { w: el.offsetWidth, h: el.offsetHeight } : { w: 0, h: 0 }; },
+    ctl(msg) { if (T.ws && T.ws.readyState === 1 && !T.exited) T.ws.send(msg); },
     kill() { if (T.ws && T.ws.readyState === 1 && !T.exited) T.ws.send("k"); },
     dispose() { T.closed = true; try { if (T.ws) T.ws.close(); } catch (_) {} if (gl) gl.dispose(); term.dispose(); },
     detach() { T.closed = true; try { if (T.ws) T.ws.close(); } catch (_) {} },

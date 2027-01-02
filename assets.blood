@@ -616,6 +616,11 @@ body.agents .main-top-bar-spacer { display: none; }
 .ag-drow .nm small { color: var(--faint); font-size: 11px; }
 .ag-drow .ok { color: var(--ag-ok); }
 .ag-note { color: var(--faint); font-size: 12px; padding: 18px 6px; text-align: center; }
+#gone { position: fixed; inset: 0; z-index: 200; background: rgba(0, 0, 0, .55); display: grid; place-items: center; font: 13px var(--ui); }
+#gone .sheet { background: var(--bg3); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow); padding: 20px 24px; max-width: 460px; color: var(--fg); line-height: 1.5; }
+#gone .big { font: 600 15px var(--ui); margin-bottom: 8px; }
+#gone code { font: 12px var(--mono); color: var(--accent-fg); }
+#gone button { margin-top: 14px; height: 26px; padding: 0 14px; border-radius: var(--r); background: var(--accent); color: var(--on-accent, #fff); }
 #ag-confirm { position: fixed; z-index: 90; width: 280px; background: var(--bg3); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow); padding: 12px; font: 12px var(--ui); }
 #ag-confirm p { margin: 0 0 10px; color: var(--fg); line-height: 1.5; }
 #ag-confirm code { font-family: var(--mono); color: var(--accent-fg); font-weight: 600; }
@@ -769,6 +774,7 @@ body.agents .main-top-bar-spacer { display: none; }
   <dt><kbd>J</kbd> <kbd>K</kbd> · <kbd>V</kbd></dt><dd>PR: next / previous file · mark viewed</dd>
 </dl></div></div>
 <div id="toast" hidden></div>
+<div id="gone" hidden><div class="sheet"><div class="big" id="gone-title"></div><div id="gone-text"></div><button id="gone-reload">Reload</button></div></div>
 <div id="ag-confirm" hidden><p id="ag-confirm-msg"></p><div class="row"><button id="ag-c-no">Cancel</button><button class="red" id="ag-c-yes">Kill session</button></div></div>
 <div id="ctx" hidden></div>
 <script src="/editor.js"></script>
@@ -866,8 +872,25 @@ function applyConfig(cfg) {
 }
 async function pollConfig() {
   if (document.hidden) return;
-  try { const r = await fetch(api("/api/customize")); if (!r.ok) return; const cfg = await r.json(); if (cfg.version !== CFG.version) applyConfig(cfg); } catch (_) { /* server gone; try again later */ }
+  try {
+    const r = await fetch(api("/api/customize"));
+    if (r.status === 403) { serverGone("token"); return; }
+    if (!r.ok) return;
+    serverBack();
+    const cfg = await r.json(); if (cfg.version !== CFG.version) applyConfig(cfg);
+  } catch (_) { serverGone("down"); }
 }
+/* the server stopped (or restarted with a new token): say so instead of a page that silently stops working */
+const GONE = { misses: 0 };
+function serverGone(why) {
+  if (why === "down" && ++GONE.misses < 2) return;   // one missed poll can be a hiccup
+  $("#gone-title").textContent = why === "token" ? "This page's session has ended" : "fastcode stopped";
+  $("#gone-text").innerHTML = why === "token"
+    ? "fastcode was restarted, so this page's token is no longer valid. Open the new link that <code>fastcode</code> printed when it started."
+    : "The fastcode server is not answering. Restart it (<code>fastcode " + esc(S.root || ".") + "</code>) and reload this page. Your files are saved on disk; terminals and agents in tmux keep running.";
+  $("#gone").hidden = false;
+}
+function serverBack() { GONE.misses = 0; if (!$("#gone").hidden) $("#gone").hidden = true; }
 if (CFG.cfg) applyConfig(CFG.cfg); else setTheme(localStorage.getItem("fastcode.theme") || "github-dark");
 setInterval(pollConfig, 2000);
 document.addEventListener("visibilitychange", pollConfig);
@@ -885,6 +908,7 @@ async function pickTheme(t) {
   if (!r || !r.ok) toast("Theme: " + t.name + " (could not save it to settings.json)");
 }
 $("#btn-theme").onclick = themePicker;
+$("#gone-reload").onclick = () => location.reload();
 if (localStorage.getItem("fastcode.wrap") === "1") document.body.classList.add("word-wrap");
 const sideW = localStorage.getItem("fastcode.sidew"); if (sideW) document.documentElement.style.setProperty("--side-w", sideW + "px");
 
@@ -3217,18 +3241,28 @@ async function agShowTerm(a) {
       url: (s, c, r) => `ws://${location.hostname}:${S.termPort}/term?t=${TOKEN}&tmux=${encodeURIComponent(a.session)}&cols=${c}&rows=${r}`,
       theme: termTheme(), fontFamily: tf.family, fontSize: tf.size, scrollback: 0,   // tmux keeps the history
       onLink: uri => window.open(uri, "_blank", "noopener"),
+      onFocus: () => agTakeOver(x),
     });
     AG.terms.set(a.pane, x);
     // keep only the most recently used few attached
     const old = [...AG.terms.entries()].filter(([p]) => p !== a.pane).sort((p, q) => q[1].used - p[1].used);
     for (const [p, y] of old.slice(AG_KEEP - 1)) agDropTerm(p, y);
   }
-  if (x.pane.hidden) x.resizedAt = performance.now();   // shown again: tmux resizes the window to it
+  if (x.pane.hidden) { x.resizedAt = performance.now(); agTakeOver(x); }   // shown again: take the window size back
   x.used = performance.now();
   for (const [p, y] of AG.terms) y.pane.hidden = p !== a.pane;
   agSize(x);
   if (!x.shown) { x.shown = true; }
 }
+// With several terminals on one session (tmux window-size latest), make fastcode's client the
+// latest one so the window is fastcode's size and the xterm is filled (term.blood: `t`).
+function agTakeOver(x) {
+  const now = performance.now();
+  if (now - (x.tookAt || 0) < 500) return;
+  x.tookAt = now; x.resizedAt = now;
+  x.h.ctl("t");
+}
+addEventListener("focus", () => { if (AG.open) { const x = AG.terms.get(AG.sel); if (x && !x.pane.hidden) agTakeOver(x); } });
 function agDropTerm(pane, x) { try { x.h.kill(); x.h.dispose(); } catch (_) {} x.pane.remove(); AG.terms.delete(pane); }
 // The agent's xterm fills the centre: fit on show, on switching, and whenever the panel resizes.
 function agSize(x) {
@@ -3669,7 +3703,7 @@ addEventListener("keydown", e => {
 /* ---------- start ---------- */
 (async () => {
   try { await loadInfo(); paintFetchTitle(); }
-  catch (_) { $("#empty").innerHTML = `<div class="empty-inner">This page needs the link printed by <b>fastcode</b> (with its <code>?t=</code> token).</div>`; return; }
+  catch (e) { $("#empty").innerHTML = `<div class="empty-inner">This page needs the link printed by <b>fastcode</b> (with its <code>?t=</code> token).</div>`; if (TOKEN) { GONE.misses = 1; serverGone(/token/i.test(e.message) ? "token" : "down"); } return; }
   let session = {};
   try { session = JSON.parse(localStorage.getItem(sessionKey()) || "{}"); } catch (_) {}
   for (const d of session.dirs || []) S.openDirs.add(d);
@@ -4227,7 +4261,7 @@ ${d.join(`
 }
 `;var Il=!1,Rp=new TextEncoder,Dp=65536;function Ap(e,t){if(!Il){let a=document.createElement("style");a.textContent=Ol,document.head.appendChild(a),Il=!0}let i=new Va({allowProposedApi:!0,cursorBlink:!0,scrollback:t.scrollback??1e4,fontFamily:t.fontFamily,fontSize:t.fontSize||13,lineHeight:1.2,theme:t.theme,macOptionIsMeta:!0,drawBoldTextInBrightColors:!1,minimumContrastRatio:1}),s=new Ga;i.loadAddon(s);let r=new Pl;i.loadAddon(r),i.unicode.activeVersion="11",i.loadAddon(new _l((a,d)=>{t.onLink?t.onLink(d,a):window.open(d,"_blank","noopener")})),i.open(e);let n=null;try{n=new ul,n.onContextLoss(()=>{n.dispose(),n=null}),i.loadAddon(n)}catch{n=null}try{s.fit()}catch{}let o={term:i,ws:null,sid:0,exited:!1,drawn:0,acked:0,pendingIn:[],closed:!1,lastOut:0},h=a=>{if(o.exited)return;let d=typeof a=="string"?Rp.encode(a):a;o.ws&&o.ws.readyState===1?o.ws.send(d):o.pendingIn.push(d)};i.onData(a=>h(a)),i.onBinary(a=>{let d=new Uint8Array(a.length);for(let c=0;c<a.length;c++)d[c]=a.charCodeAt(c)&255;h(d)}),i.onTitleChange(a=>t.onTitle&&t.onTitle(a)),i.onResize(({cols:a,rows:d})=>{o.ws&&o.ws.readyState===1&&o.ws.send(`r${a}x${d}`)}),i.textarea&&i.textarea.addEventListener("focus",()=>t.onFocus&&t.onFocus());function l(){if(o.closed)return;o.cols0=i.cols,o.rows0=i.rows;let a=new WebSocket(t.url(o.sid,i.cols,i.rows));a.binaryType="arraybuffer",o.ws=a,o.drawn=0,o.acked=0;let d=o.sid!==0;a.onopen=()=>{(i.cols!==o.cols0||i.rows!==o.rows0)&&a.send(`r${i.cols}x${i.rows}`);for(let c of o.pendingIn.splice(0))a.send(c)},a.onmessage=c=>{if(typeof c.data=="string"){let f=c.data[0];if(f==="s"){let p=+c.data.slice(1);d&&p===o.sid&&i.reset(),d=!1,o.sid=p,t.onSid&&t.onSid(p)}else if(f==="x"){o.exited=!0;let p=+c.data.slice(1);i.write(`\r
 \x1B[2m[process exited${p>=0?" with code "+p:""}]\x1B[0m\r
-`),t.onExit&&t.onExit(p)}return}let u=new Uint8Array(c.data);o.lastOut=performance.now(),i.write(u,()=>{o.drawn+=u.length,o.drawn-o.acked>=Dp&&a.readyState===1&&(a.send("a"+(o.drawn-o.acked)),o.acked=o.drawn)})},a.onclose=()=>{o.closed||o.exited||setTimeout(l,300)}}return l(),{term:i,T:o,fit(){try{s.fit()}catch{}},focus(){i.focus()},write(a){h(a)},paste(a){i.paste(a)},clear(){i.clear()},get sid(){return o.sid},get exited(){return o.exited},setTheme(a){i.options.theme=a},setFontSize(a){i.options.fontSize=a;try{s.fit()}catch{}},setFont(a,d){a&&(i.options.fontFamily=a),d&&(i.options.fontSize=d)},resize(a,d){(a!==i.cols||d!==i.rows)&&i.resize(a,d)},proposed(){try{return s.proposeDimensions()||null}catch{return null}},screenSize(){let a=i.element&&i.element.querySelector(".xterm-screen");return a?{w:a.offsetWidth,h:a.offsetHeight}:{w:0,h:0}},kill(){o.ws&&o.ws.readyState===1&&!o.exited&&o.ws.send("k")},dispose(){o.closed=!0;try{o.ws&&o.ws.close()}catch{}n&&n.dispose(),i.dispose()},detach(){o.closed=!0;try{o.ws&&o.ws.close()}catch{}},renderer:()=>n?"webgl":"dom"}}return ql(Bp);})();
+`),t.onExit&&t.onExit(p)}return}let u=new Uint8Array(c.data);o.lastOut=performance.now(),i.write(u,()=>{o.drawn+=u.length,o.drawn-o.acked>=Dp&&a.readyState===1&&(a.send("a"+(o.drawn-o.acked)),o.acked=o.drawn)})},a.onclose=()=>{o.closed||o.exited||setTimeout(l,300)}}return l(),{term:i,T:o,fit(){try{s.fit()}catch{}},focus(){i.focus()},write(a){h(a)},paste(a){i.paste(a)},clear(){i.clear()},get sid(){return o.sid},get exited(){return o.exited},setTheme(a){i.options.theme=a},setFontSize(a){i.options.fontSize=a;try{s.fit()}catch{}},setFont(a,d){a&&(i.options.fontFamily=a),d&&(i.options.fontSize=d)},resize(a,d){(a!==i.cols||d!==i.rows)&&i.resize(a,d)},proposed(){try{return s.proposeDimensions()||null}catch{return null}},screenSize(){let a=i.element&&i.element.querySelector(".xterm-screen");return a?{w:a.offsetWidth,h:a.offsetHeight}:{w:0,h:0}},ctl(a){o.ws&&o.ws.readyState===1&&!o.exited&&o.ws.send(a)},kill(){o.ws&&o.ws.readyState===1&&!o.exited&&o.ws.send("k")},dispose(){o.closed=!0;try{o.ws&&o.ws.close()}catch{}n&&n.dispose(),i.dispose()},detach(){o.closed=!0;try{o.ws&&o.ws.close()}catch{}},renderer:()=>n?"webgl":"dom"}}return ql(Bp);})();
 /*! Bundled license information:
 
 @xterm/xterm/lib/xterm.mjs:

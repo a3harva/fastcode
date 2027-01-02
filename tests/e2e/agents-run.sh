@@ -54,4 +54,4 @@ cpid=$!
 pid=$!
 for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q 'http://' "$log" && break; sleep 0.3; done
 url=$(grep -o 'http://[^ ]*' "$log")
-cd "$work" && node agents.mjs "$url" "$sock" "$fix" "$FASTCODE_CONFIG_DIR" "$work/agbin"
+cd "$work" && node agents.mjs "$url" "$sock" "$fix" "$FASTCODE_CONFIG_DIR" "$work/agbin" "$pid"
