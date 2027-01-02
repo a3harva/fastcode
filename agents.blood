@@ -58,6 +58,7 @@ pub struct ClientInfo {
     height: u64 = 0
     ignore_size: bool = false
     activity: u64 = 0
+    pid: u64 = 0
 }
 
 /// One agent, as the page gets it.
@@ -111,7 +112,7 @@ pub struct AgentPrefs {
 }
 
 pub const PANE_FORMAT: str = "#{session_name}\t#{session_created}\t#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}\t#{window_activity}\t#{@fastcode_name}\t#{pane_dead}\t#{window_index}"
-pub const CLIENT_FORMAT: str = "#{session_name}\t#{client_width}\t#{client_height}\t#{client_flags}\t#{client_activity}"
+pub const CLIENT_FORMAT: str = "#{session_name}\t#{client_width}\t#{client_height}\t#{client_flags}\t#{client_activity}\t#{client_pid}"
 
 // ---------- pure parsing ----------
 
@@ -186,7 +187,8 @@ pub fn parse_clients(text: str) -> Vec<ClientInfo> {
     for line in text.lines() {
         let f = line.split("\t")
         if f.len() < 5 { continue }
-        out.push(ClientInfo { session: f[0].clone(), width: num(f[1]), height: num(f[2]), ignore_size: f[3].contains("ignore-size"), activity: num(f[4]) })
+        let pid = if f.len() > 5 { num(f[5]) } else { 0 }
+        out.push(ClientInfo { session: f[0].clone(), width: num(f[1]), height: num(f[2]), ignore_size: f[3].contains("ignore-size"), activity: num(f[4]), pid })
     }
     out
 }
@@ -343,12 +345,16 @@ pub fn agent_status(screen: str, quiet_secs: u64, dead: bool) -> str {
 pub fn last_line(screen: str) -> str {
     let lines = tail_lines(screen, 40)
     let n = lines.len()
-    // the bottom block (input box, status line) starts at the highest chrome line near the bottom
+    // The bottom block (input box, spinner, status rows) is the cluster of chrome lines nearest
+    // the bottom: rules and box edges at most 4 lines apart, starting in the last 12 lines.
     let cut = n
     let i = n
-    while i > 0 && n - i < 12 {
+    while i > 0 {
         i -= 1
-        if is_chrome(lines[i]) || is_busy_line(lines[i]) { cut = i }
+        let chrome = is_chrome(lines[i]) || is_busy_line(lines[i])
+        if chrome && (cut == n && n - i <= 12 || cut != n && cut - i <= 4) { cut = i }
+        if cut != n && cut - i > 4 { break }
+        if cut == n && n - i > 12 { break }
     }
     let j = cut
     while j > 0 {
@@ -365,14 +371,23 @@ pub fn last_line(screen: str) -> str {
     ""
 }
 
-/// The size of the most recently used client on `session` that is not fastcode's own
-/// (fastcode attaches with `ignore-size`), or (0, 0).
-pub fn user_client_size(session: str, clients: [ClientInfo]) -> (u64, u64) {
+/// Whether a tmux client is one of fastcode's agent terminals: this fastcode's child (`own_pid`),
+/// or any client with `ignore-size` (what fastcode attaches with while the user's terminal is on
+/// the same session).
+pub fn is_fastcode_client(c: ClientInfo, procs: [Proc], own_pid: u64) -> bool {
+    if c.ignore_size { return true }
+    if own_pid == 0 { return false }
+    for p in procs { if p.pid == c.pid { return p.ppid == own_pid } }
+    false
+}
+
+/// The size of the most recently used client on `session` that is not fastcode's own, or (0, 0).
+pub fn user_client_size(session: str, clients: [ClientInfo], procs: [Proc], own_pid: u64) -> (u64, u64) {
     let best: (u64, u64) = (0, 0)
     let at: u64 = 0
     let found = false
     for c in clients {
-        if c.session != session || c.ignore_size { continue }
+        if c.session != session || is_fastcode_client(c, procs, own_pid) { continue }
         if !found || c.activity >= at { best = (c.width, c.height); at = c.activity; found = true }
     }
     best
@@ -383,7 +398,7 @@ pub fn split_sections(text: str) -> Vec<str> { text.split("\n--fc-section--\n") 
 
 /// Builds the agent list from the snapshot (pure: `captures` maps pane id to its screen text and
 /// `ahead` maps a worktree path to its commit count).
-pub fn build_agents(root: str, now: u64, worktrees: [Worktree], panes: [PaneInfo], clients: [ClientInfo], procs: [Proc], hidden: Vec<str>) -> Vec<Agent> {
+pub fn build_agents(root: str, own_pid: u64, worktrees: [Worktree], panes: [PaneInfo], clients: [ClientInfo], procs: [Proc], hidden: Vec<str>) -> Vec<Agent> {
     let out: Vec<Agent> = []
     for p in panes {
         if p.session.starts_with(VIEW_PREFIX) { continue }
@@ -391,7 +406,7 @@ pub fn build_agents(root: str, now: u64, worktrees: [Worktree], panes: [PaneInfo
         let tool = detect_tool(p.pid, p.command, procs)
         if tool.is_empty() { continue }
         let key = "${p.session}@${p.created}"
-        let (cw, ch) = user_client_size(p.session, clients)
+        let (cw, ch) = user_client_size(p.session, clients, procs, own_pid)
         let w = worktrees[wi].clone()
         out.push(Agent {
             key: key.clone(), session: p.session.clone(), name: if p.name.is_empty() { p.session.clone() } else { p.name.clone() },
@@ -401,7 +416,6 @@ pub fn build_agents(root: str, now: u64, worktrees: [Worktree], panes: [PaneInfo
             hidden: hidden.contains(key), cw, ch,
         })
     }
-    let _ = now
     out
 }
 
@@ -447,6 +461,7 @@ priv const SNAPSHOT: str = r#"
 F="$1"; V="$2"; root="$3"; pf="$4"; cf="$5"
 tm() { if [ -n "$F" ]; then tmux "$F" "$V" "$@"; else tmux "$@"; fi; }
 date +%s
+echo "$PPID"
 printf '\n--fc-section--\n'
 git -C "$root" worktree list --porcelain 2>/dev/null
 printf '\n--fc-section--\n'
@@ -508,12 +523,14 @@ pub fn list_agents(root: str, config: str, prefix: [str]) -> AgentList needs { s
     let sec = split_sections(snap)
     let project = base_of(root)
     if sec.len() < 6 { return AgentList { project, root: root.clone(), now: 0, base: "", agents: [], error: "could not run tmux" } }
-    let now = num(sec[0])
+    let head = sec[0].lines()
+    let now = if head.len() > 0 { num(head[0]) } else { 0 }
+    let own_pid = if head.len() > 1 { num(head[1]) } else { 0 }
     let worktrees = parse_worktrees(sec[1])
     if worktrees.is_empty() { worktrees.push(Worktree { path: root.clone() }) }
     let base = sec[5].trim()
     let prefs = load_prefs(config)
-    let agents = build_agents(root, now, worktrees, parse_panes(sec[2]), parse_clients(sec[3]), parse_ps(sec[4]), prefs.hidden)
+    let agents = build_agents(root, own_pid, worktrees, parse_panes(sec[2]), parse_clients(sec[3]), parse_ps(sec[4]), prefs.hidden)
     if !agents.is_empty() {
         let dargs = prefix_args(prefix)
         dargs.push(base.clone())

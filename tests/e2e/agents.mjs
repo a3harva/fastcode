@@ -1,0 +1,174 @@
+// Browser checks for the Agents view against a private tmux server (see agents-run.sh).
+// Usage: node agents.mjs URL SOCKET ROOT CONFIG_DIR AGENT_BIN. Prints PASS/FAIL lines.
+import { chromium } from "playwright";
+import { execFileSync } from "child_process";
+import { readFileSync, existsSync } from "fs";
+const [url, sock, root, cfgDir, bin] = process.argv.slice(2);
+const tm = (...a) => { try { return execFileSync("tmux", ["-L", sock, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); } catch (_) { return ""; } };
+const sessions = () => tm("list-sessions", "-F", "#{session_name}").split("\n").filter(Boolean);
+const b = await chromium.launch();
+const page = await b.newPage({ viewport: { width: 1500, height: 900 } });
+const errs = []; page.on("pageerror", e => errs.push(String(e)));
+await page.route(/fonts\.(googleapis|gstatic)/, r => r.abort());
+let pass = 0, fail = 0;
+const check = (name, ok, info) => { if (ok) { pass++; console.log("PASS", name); } else { fail++; console.log("FAIL", name, info ?? ""); } };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function waitFor(fn, ms = 8000) { const t = Date.now(); while (Date.now() - t < ms) { if (await fn()) return true; await sleep(60); } return false; }
+const names = () => page.$$eval("#ag-cards .ag-card .nm", els => els.map(e => e.textContent));
+const card = name => page.locator("#ag-cards .ag-card", { has: page.locator(".nm", { hasText: new RegExp(`^${name}$`) }) });
+const cardStatus = name => card(name).getAttribute("class").then(c => (c.match(/working|waiting|exited/) || [""])[0]).catch(() => "");
+// what the selected agent's xterm shows
+const screen = () => page.evaluate(() => { const x = AG.terms.get(AG.sel); if (!x) return ""; const t = x.h.term, bf = t.buffer.active; let s = ""; for (let i = 0; i < t.rows; i++) { const l = bf.getLine(bf.viewportY + i); s += (l ? l.translateToString(true) : "") + "\n"; } return s; });
+const xsize = () => page.evaluate(() => { const x = AG.terms.get(AG.sel); return x ? [x.h.term.cols, x.h.term.rows] : null; });
+// fastcode's own tmux clients: `tmux -L <sock> attach-session ...` processes (the test's "user
+// terminal" uses `attach`)
+const ourClients = () => { try { return execFileSync("pgrep", ["-af", `tmux -L ${sock} attach-session`], { encoding: "utf8" }).split("\n").filter(Boolean); } catch (_) { return []; } };
+const flagsOf = s => tm("list-clients", "-F", "#{session_name} #{client_flags}").split("\n").filter(l => l.startsWith(s + " "));
+
+await page.goto(url, { waitUntil: "domcontentloaded" });
+await page.evaluate(() => { localStorage.clear(); sessionStorage.clear(); });
+await page.reload({ waitUntil: "domcontentloaded" });
+await page.waitForFunction(() => S.root && S.termPort);
+
+/* the toggle */
+check("Agents button is in the view switch, after Code and PR", (await page.$$eval("#mode-switch button", bs => bs.map(x => x.dataset.mode).join(","))) === "code,pr,agents");
+await waitFor(async () => await page.$eval("#ag-badge", e => !e.hidden));
+check("the button shows a count badge", (await page.$eval("#ag-badge", e => e.textContent)) !== "");
+await page.keyboard.press("Control+Shift+A");
+check("Ctrl+Shift+A opens the Agents view", await page.evaluate(() => S.mode === "agents" && document.body.classList.contains("agents")));
+check("the file tree is hidden", await page.$eval("#side", e => getComputedStyle(e).display === "none"));
+check("the project name is at the top", (await page.textContent("#agents-proj")).includes("agfix"));
+
+/* listing */
+await waitFor(async () => (await names()).length >= 3);
+const listed = await names(); 
+check("agents in the folder and its worktrees are listed", ["ag-main", "ag-one", "Docs writer"].every(n => listed.includes(n)), listed);
+check("agents in other folders and plain shells are not", !listed.includes("ag-out") && !listed.includes("ag-shell"), listed);
+check("@fastcode_name names the card", listed.includes("Docs writer") && !listed.includes("ag-two"));
+const chips = async n => (await card(n).locator(".ag-chip").allTextContents()).join(" | ");
+check("main checkout chip", (await chips("ag-main")) === "project root | main", await chips("ag-main"));
+check("worktree and branch chips with commits ahead of main", (await chips("ag-one")) === "⎇ one | feat/one +2", await chips("ag-one"));
+check("tool icons", (await card("ag-one").locator(".tl").getAttribute("title")) === "claude" && (await card("Docs writer").locator(".tl").getAttribute("title")) === "codex");
+check("a busy agent is working", await waitFor(async () => (await cardStatus("ag-one")) === "working"));
+check("a quiet agent at its prompt is waiting", await waitFor(async () => (await cardStatus("ag-main")) === "waiting"));
+check("waiting agents sort to the top", (await names())[0] !== "ag-one");
+check("the card shows the pane's last line", (await card("ag-main").locator(".last").textContent()).includes("cwd "), await card("ag-main").locator(".last").textContent());
+
+/* the live terminal */
+let t0 = Date.now();
+await card("ag-main").click();
+check("clicking a card opens its live terminal", await waitFor(async () => (await screen()).includes("> ")), await screen());
+const firstOpen = Date.now() - t0;
+check("the header and footer describe the agent", (await page.textContent("#ag-hd-name")) === "ag-main" && (await page.textContent("#ag-ft")).includes("tmux ag-main") && (await page.textContent("#ag-ft")).includes("branch main"));
+check("the tmux status bar is there (the real terminal)", await waitFor(async () => (await screen()).includes("[ag-main]")));
+// the user's own client is 100x30: fastcode takes exactly that size and doesn't resize the window
+check("with the user's terminal attached, the xterm takes its size", await waitFor(async () => JSON.stringify(await xsize()) === "[100,30]"), JSON.stringify(await xsize()));
+check("…and the window keeps the user's size", tm("display", "-p", "-t", "ag-main", "#{window_width}x#{window_height}").trim() === "100x29", tm("display", "-p", "-t", "ag-main", "#{window_width}x#{window_height}"));
+check("fastcode's tmux client has ignore-size", flagsOf("ag-main").some(l => l.includes("ignore-size")), flagsOf("ag-main"));
+// typing reaches the agent
+await page.keyboard.type("work 3"); await page.keyboard.press("Enter");
+check("keystrokes reach the agent", await waitFor(async () => tm("capture-pane", "-p", "-t", "ag-main").includes("Working"), 5000));
+check("status turns to working", await waitFor(async () => (await cardStatus("ag-main")) === "working", 6000));
+check("…and back to waiting when it is done", await waitFor(async () => (await cardStatus("ag-main")) === "waiting", 12000));
+check("the terminal shows the agent's answer", (await screen()).includes("finished the task: work 3"));
+check("the card's last line follows", (await card("ag-main").locator(".last").textContent()).includes("Shall I continue"), await card("ag-main").locator(".last").textContent());
+
+/* switching: a fresh attach, then a kept one */
+t0 = Date.now();
+await card("Docs writer").click();
+check("switching opens the other agent", await waitFor(async () => (await screen()).includes("[ag-two]")));
+const secondOpen = Date.now() - t0;
+const sz = await xsize(), win = tm("display", "-p", "-t", "ag-two", "#{window_width}x#{window_height}").trim();
+check("…attached as a normal client", flagsOf("ag-two").length === 1 && !flagsOf("ag-two")[0].includes("ignore-size"), flagsOf("ag-two"));
+check("with no other client, the window takes fastcode's size", await waitFor(async () => tm("display", "-p", "-t", "ag-two", "#{window_width}x#{window_height}").trim() === `${sz[0]}x${sz[1] - 1}`), `${JSON.stringify(sz)} vs ${win}`);
+t0 = Date.now();
+await card("ag-main").click();
+check("switching back shows the kept terminal", await waitFor(async () => (await screen()).includes("[ag-main]")));
+const back = Date.now() - t0;
+console.log(`switch times: first open ${firstOpen} ms, another agent ${secondOpen} ms, back to a kept one ${back} ms`);
+check("switching back to a kept terminal is quick", back < 500, back);
+
+/* the eye: mark completed, persistently, and back */
+await card("Docs writer").hover();
+await card("Docs writer").locator("[data-act=hide]").click();
+check("the eye moves the agent to Completed", await waitFor(async () => !(await names()).includes("Docs writer") && (await page.textContent("#ag-done-cnt")) === "1"));
+check("Completed is collapsed by default", await page.$eval("#ag-done-list", e => getComputedStyle(e).display === "none"));
+const prefs = JSON.parse(readFileSync(`${cfgDir}/agents.json`, "utf8"));
+check("it is stored in agents.json, keyed by session and creation time", prefs.hidden.length === 1 && /^ag-two@\d+$/.test(prefs.hidden[0]), JSON.stringify(prefs));
+check("tmux is not touched", sessions().includes("ag-two"));
+await page.reload({ waitUntil: "domcontentloaded" });
+await page.waitForFunction(() => S.mode === "agents");
+await waitFor(async () => (await names()).length >= 2);
+check("the hidden state survives a reload", !(await names()).includes("Docs writer") && (await page.textContent("#ag-done-cnt")) === "1");
+await page.click("#ag-done-hd");
+check("Completed expands", await page.$eval("#ag-done-list", e => getComputedStyle(e).display !== "none") && (await page.textContent("#ag-done-list")).includes("Docs writer"));
+await page.click("#ag-done-list [data-act=unhide]");
+check("the eye in Completed brings it back", await waitFor(async () => (await names()).includes("Docs writer") && (await page.textContent("#ag-done-cnt")) === "0"));
+check("…and agents.json forgets it", JSON.parse(readFileSync(`${cfgDir}/agents.json`, "utf8")).hidden.length === 0);
+
+/* a new session with the same name shows up again */
+await card("Docs writer").hover(); await card("Docs writer").locator("[data-act=hide]").click();
+await waitFor(async () => !(await names()).includes("Docs writer"));
+tm("kill-session", "-t", "=ag-two");
+await sleep(1100);  // session_created has one-second resolution
+tm("new-session", "-d", "-s", "ag-two", "-x", "120", "-y", "36", "-c", `${root}-wt/two`, `node ${bin}/codex`);
+check("a new session with a hidden session's name is shown", await waitFor(async () => (await names()).includes("ag-two"), 8000), await names());
+
+/* x: kill, with a confirm */
+await card("ag-one").hover();
+await card("ag-one").locator("[data-act=kill]").click();
+check("x asks for confirmation", await page.isVisible("#ag-confirm") && (await page.textContent("#ag-confirm")).includes("ag-one") && (await page.textContent("#ag-confirm")).includes("worktree and branch are kept"));
+await page.click("#ag-c-no");
+check("cancel keeps the session", !(await page.isVisible("#ag-confirm")) && sessions().includes("ag-one"));
+await card("ag-one").hover();
+await card("ag-one").locator("[data-act=kill]").click();
+await page.click("#ag-c-yes");
+check("confirm kills the tmux session", await waitFor(async () => !sessions().includes("ag-one")));
+check("its card disappears", await waitFor(async () => !(await names()).includes("ag-one")));
+check("the worktree is kept", existsSync(`${root}-wt/one/one.txt`));
+const kill = await page.evaluate(async () => { const r = await fetch(api("/api/agents/kill", { q: "ag-out" }), { method: "POST" }); return r.json(); });
+check("sessions outside the project cannot be killed", !kill.ok && sessions().includes("ag-out"), JSON.stringify(kill));
+const bad = await page.evaluate(async () => { const r = await fetch(api("/api/agents/kill", { q: "a;b" }), { method: "POST" }); return r.json(); });
+check("bad session names are refused", !bad.ok);
+
+/* the terminal URL only opens real sessions */
+const probe = await page.evaluate(n => new Promise(res => {
+  const ws = new WebSocket(`ws://${location.hostname}:${S.termPort}/term?t=${TOKEN}&tmux=${encodeURIComponent(n)}&cols=80&rows=24`);
+  ws.binaryType = "arraybuffer"; let txt = "";
+  ws.onmessage = e => { if (typeof e.data === "string") txt += "|" + e.data; else txt += new TextDecoder().decode(e.data); };
+  ws.onclose = () => res(txt); setTimeout(() => { try { ws.close(); } catch (_) {} res(txt); }, 3000);
+}), "no-such-session");
+check("tmux=<unknown session> is refused", probe.includes("no tmux session") && probe.includes("|x-1"), probe);
+const probe2 = await page.evaluate(() => new Promise(res => {
+  const ws = new WebSocket(`ws://${location.hostname}:${S.termPort}/term?t=${TOKEN}&tmux=${encodeURIComponent("x;touch /tmp/fc-pwned")}&cols=80&rows=24`);
+  let txt = ""; ws.onmessage = e => { if (typeof e.data === "string") txt += "|" + e.data; }; ws.onclose = () => res(txt); setTimeout(() => res(txt), 3000);
+}));
+check("tmux=<bad name> is refused", probe2.includes("|x-1") && !existsSync("/tmp/fc-pwned"), probe2);
+
+/* exited */
+await card("ag-main").click();
+await waitFor(async () => (await screen()).includes("[ag-main]"));
+tm("send-keys", "-t", "=ag-main:", "quit", "Enter");
+check("an agent whose session ends shows as exited", await waitFor(async () => (await cardStatus("ag-main")) === "exited", 8000), await cardStatus("ag-main"));
+await card("ag-main").hover(); await card("ag-main").locator("[data-act=kill]").click();
+check("an exited card can be dismissed", await waitFor(async () => !(await names()).includes("ag-main")));
+
+/* leaving the view detaches; nothing leaks */
+const before = ourClients().length;
+await page.keyboard.press("Control+Shift+A");
+check("Ctrl+Shift+A goes back to Code", await page.evaluate(() => S.mode === "code") && await page.$eval("#side", e => getComputedStyle(e).display !== "none"));
+check("leaving the view detaches fastcode's clients", await waitFor(async () => ourClients().length === 0), `${before} -> ${ourClients().join("; ")}`);
+check("the agents keep running", sessions().includes("ag-two") && sessions().includes("ag-out"));
+check("no fc-view sessions exist", !sessions().some(s => s.startsWith("fc-view")), sessions());
+await page.keyboard.press("Control+Shift+A");
+await waitFor(async () => (await names()).length >= 1);
+await card("ag-two").click();
+await waitFor(async () => ourClients().length === 1);
+await page.close();
+check("closing the page detaches too", await waitFor(async () => ourClients().length === 0), ourClients());
+check("sessions are exactly the test's", JSON.stringify(sessions().sort()) === JSON.stringify(["ag-out", "ag-shell", "ag-two"]), sessions());
+
+check("no page errors", errs.length === 0, errs.join("\n"));
+await b.close();
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

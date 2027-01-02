@@ -6,7 +6,7 @@
 //            question, and waits again
 //   "quit"   exits
 // `--work N` starts with N seconds of work.
-import readline from "node:readline";
+const readline = require("node:readline");
 
 const SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 const rule = () => "─".repeat(Math.max(10, Math.min(process.stdout.columns || 80, 200) - 1));

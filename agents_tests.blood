@@ -117,10 +117,13 @@ test "panes and clients parse" {
     let panes = parse_panes("work\t1700000000\t%3\t4242\tnode\t/src/app\t1700000100\tMy task\t0\t1\nbroken line\n")
     assert panes.len() == 1
     assert panes[0] == PaneInfo { session: "work", created: 1700000000, pane: "%3", pid: 4242, command: "node", path: "/src/app", activity: 1700000100, name: "My task", dead: false, window: "1" }
-    let clients = parse_clients("work\t133\t37\tattached,UTF-8\t50\nwork\t90\t30\tattached,ignore-size,UTF-8\t90\nwork\t80\t24\tattached\t10\nother\t10\t10\tattached\t99\n")
-    assert user_client_size("work", clients) == (133u64, 37u64)
-    assert user_client_size("other", clients) == (10u64, 10u64)
-    assert user_client_size("none", clients) == (0u64, 0u64)
+    let clients = parse_clients("work\t133\t37\tattached,UTF-8\t50\t11\nwork\t90\t30\tattached,ignore-size,UTF-8\t90\t12\nwork\t80\t24\tattached\t10\t13\nother\t10\t10\tattached\t99\t14\nmine\t150\t40\tattached\t99\t15\n")
+    let procs = parse_ps("11 1 tmux a\n12 7 tmux attach-session -f ignore-size -t =work\n13 1 tmux\n14 1 tmux\n15 7 tmux attach-session -t =mine\n")
+    assert user_client_size("work", clients, procs, 7) == (133u64, 37u64)
+    assert user_client_size("other", clients, procs, 7) == (10u64, 10u64)
+    assert user_client_size("none", clients, procs, 7) == (0u64, 0u64)
+    assert user_client_size("mine", clients, procs, 7) == (0u64, 0u64)
+    assert user_client_size("mine", clients, procs, 8) == (150u64, 40u64)
 }
 
 test "status: busy markers, recent output, quiet" {
@@ -148,7 +151,7 @@ test "agents are built only for this project's worktrees, never fastcode's own s
     let w = parse_worktrees(PORCELAIN)
     let panes = parse_panes("a\t10\t%1\t100\tpi\t/src/app\t50\t\t0\t1\nb\t11\t%2\t200\tzsh\t/src/app-wt/feature\t60\tNice name\t0\t1\nc\t12\t%3\t300\tpi\t/tmp/other\t70\t\t0\t1\nfc-view-1\t13\t%4\t400\tpi\t/src/app\t80\t\t0\t1\nd\t14\t%5\t500\tzsh\t/src/app\t90\t\t0\t1\n")
     let procs = parse_ps("200 1 zsh\n201 200 node /x/bin/codex\n500 1 zsh\n")
-    let agents = build_agents("/src/app", 100, w, panes, [], procs, ["b@11"])
+    let agents = build_agents("/src/app", 1, w, panes, [], procs, ["b@11"])
     assert agents.len() == 2
     assert agents[0].session == "a" && agents[0].tool == "pi" && agents[0].main_checkout && agents[0].branch == "main" && !agents[0].hidden
     assert agents[1].name == "Nice name" && agents[1].tool == "codex" && !agents[1].main_checkout && agents[1].branch == "feat/x" && agents[1].hidden
@@ -168,10 +171,16 @@ test "tmux flags and session names" {
     assert valid_session_name("pi-fastcode_2") && valid_session_name("0")
     assert !valid_session_name("") && !valid_session_name("-t") && !valid_session_name("a b") && !valid_session_name("a;rm")
     assert !valid_session_name("x:1") && !valid_session_name("a.b") && !valid_session_name("=x")
-    assert tmux_attach_args(["-L", "s"], "work") == ["-L", "s", "attach-session", "-f", "ignore-size", "-t", "=work"]
+    assert tmux_attach_args(["-L", "s"], "work", true) == ["-L", "s", "attach-session", "-f", "ignore-size", "-t", "=work"]
+    assert tmux_attach_args([], "work", false) == ["attach-session", "-t", "=work"]
 }
 
 test "an agent terminal is asked for with tmux=" {
-    let u = parse_upgrade("GET /term?t=abc&tmux=my-agent&cols=133&rows=37 HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\nOrigin: http://127.0.0.1:1")
-    assert u.ok && u.tmux == "my-agent" && u.cols == 133u16 && u.rows == 37u16
+    let u = parse_upgrade("GET /term?t=abc&tmux=my-agent&ignore=1&cols=133&rows=37 HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\nOrigin: http://127.0.0.1:1")
+    assert u.ok && u.tmux == "my-agent" && u.ignore && u.cols == 133u16 && u.rows == 37u16
+}
+
+test "last line ignores rules further up in the scrollback" {
+    let screen = "fake agent\ncwd /x\n\n──────────\n> work 3\n\n\nfinished the task: work 3\n? Shall I continue? (y/n)\n\n──────────\n> \n"
+    assert last_line(screen) == "? Shall I continue? (y/n)"
 }

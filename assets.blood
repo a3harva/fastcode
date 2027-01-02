@@ -3201,16 +3201,18 @@ function agDrawStage() {
 }
 async function agShowTerm(a) {
   let x = AG.terms.get(a.pane);
+  // attach with ignore-size only while the user's own terminal is on the session (see term.blood)
+  if (x && x.ignore !== !!a.cw && a.status !== "exited") { agDropTerm(a.pane, x); x = null; }
   if (a.status === "exited" && !x) { for (const y of AG.terms.values()) y.pane.hidden = true; return; }
   if (!x) {
     if (!S.termPort) { toast("Terminals are not available"); return; }
     await loadTermJs();
     if (AG.terms.has(a.pane) || AG.sel !== a.pane || !AG.open) { if (AG.terms.has(a.pane)) agShowTerm(a); return; }
     const pane = document.createElement("div"); pane.className = "agpane"; $("#ag-term").appendChild(pane);
-    x = { pane, session: a.session, used: 0, t: performance.now() };
+    x = { pane, session: a.session, used: 0, t: performance.now(), ignore: !!a.cw };
     const tf = termFont();
     x.h = FCT.create(pane, {
-      url: (s, c, r) => `ws://${location.hostname}:${S.termPort}/term?t=${TOKEN}&tmux=${encodeURIComponent(a.session)}&cols=${c}&rows=${r}`,
+      url: (s, c, r) => `ws://${location.hostname}:${S.termPort}/term?t=${TOKEN}&tmux=${encodeURIComponent(a.session)}${x.ignore ? "&ignore=1" : ""}&cols=${c}&rows=${r}`,
       theme: termTheme(), fontFamily: tf.family, fontSize: tf.size,
       onLink: uri => window.open(uri, "_blank", "noopener"),
     });
