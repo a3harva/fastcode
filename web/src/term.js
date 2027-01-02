@@ -15,7 +15,7 @@ const ACK_EVERY = 65536;   // tell the server how much we've drawn, in steps thi
 export function create(parent, opts) {
   if (!styled) { const s = document.createElement("style"); s.textContent = css; document.head.appendChild(s); styled = true; }
   const term = new Terminal({
-    allowProposedApi: true, cursorBlink: true, scrollback: 10000, fontFamily: opts.fontFamily, fontSize: opts.fontSize || 13,
+    allowProposedApi: true, cursorBlink: true, scrollback: opts.scrollback ?? 10000, fontFamily: opts.fontFamily, fontSize: opts.fontSize || 13,
     lineHeight: 1.2, theme: opts.theme, macOptionIsMeta: true, drawBoldTextInBrightColors: false, minimumContrastRatio: 1,
   });
   const fit = new FitAddon();

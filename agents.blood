@@ -88,10 +88,10 @@ pub struct Agent {
     /// Commits the worktree's HEAD has that the base branch has not (0 when unknown).
     ahead: u64
     hidden: bool
-    /// Size of the user's own most recent tmux client on this session (0 when none): the agent
-    /// terminal takes exactly this size, so it looks as it does in the user's terminal.
-    cw: u64
-    ch: u64
+    /// How many terminals other than fastcode's own are attached to the session right now.
+    viewers: u64
+    /// Whether this is the tmux session fastcode itself runs in.
+    is_self: bool
 }
 
 @derive(std.Json)
@@ -372,8 +372,7 @@ pub fn last_line(screen: str) -> str {
 }
 
 /// Whether a tmux client is one of fastcode's agent terminals: this fastcode's child (`own_pid`),
-/// or any client with `ignore-size` (what fastcode attaches with while the user's terminal is on
-/// the same session).
+/// or a client with `ignore-size` (what older fastcode builds attached with).
 pub fn is_fastcode_client(c: ClientInfo, procs: [Proc], own_pid: u64) -> bool {
     if c.ignore_size { return true }
     if own_pid == 0 { return false }
@@ -381,16 +380,13 @@ pub fn is_fastcode_client(c: ClientInfo, procs: [Proc], own_pid: u64) -> bool {
     false
 }
 
-/// The size of the most recently used client on `session` that is not fastcode's own, or (0, 0).
-pub fn user_client_size(session: str, clients: [ClientInfo], procs: [Proc], own_pid: u64) -> (u64, u64) {
-    let best: (u64, u64) = (0, 0)
-    let at: u64 = 0
-    let found = false
+/// How many clients on `session` are not fastcode's own: someone is looking at it.
+pub fn viewer_count(session: str, clients: [ClientInfo], procs: [Proc], own_pid: u64) -> u64 {
+    let n: u64 = 0
     for c in clients {
-        if c.session != session || is_fastcode_client(c, procs, own_pid) { continue }
-        if !found || c.activity >= at { best = (c.width, c.height); at = c.activity; found = true }
+        if c.session == session && !is_fastcode_client(c, procs, own_pid) { n += 1 }
     }
-    best
+    n
 }
 
 /// Splits the snapshot script's output into its sections.
@@ -398,7 +394,7 @@ pub fn split_sections(text: str) -> Vec<str> { text.split("\n--fc-section--\n") 
 
 /// Builds the agent list from the snapshot (pure: `captures` maps pane id to its screen text and
 /// `ahead` maps a worktree path to its commit count).
-pub fn build_agents(root: str, own_pid: u64, worktrees: [Worktree], panes: [PaneInfo], clients: [ClientInfo], procs: [Proc], hidden: Vec<str>) -> Vec<Agent> {
+pub fn build_agents(root: str, own_pid: u64, self_session: str, worktrees: [Worktree], panes: [PaneInfo], clients: [ClientInfo], procs: [Proc], hidden: Vec<str>) -> Vec<Agent> {
     let out: Vec<Agent> = []
     for p in panes {
         if p.session.starts_with(VIEW_PREFIX) { continue }
@@ -406,14 +402,14 @@ pub fn build_agents(root: str, own_pid: u64, worktrees: [Worktree], panes: [Pane
         let tool = detect_tool(p.pid, p.command, procs)
         if tool.is_empty() { continue }
         let key = "${p.session}@${p.created}"
-        let (cw, ch) = user_client_size(p.session, clients, procs, own_pid)
+        let viewers = viewer_count(p.session, clients, procs, own_pid)
         let w = worktrees[wi].clone()
         out.push(Agent {
             key: key.clone(), session: p.session.clone(), name: if p.name.is_empty() { p.session.clone() } else { p.name.clone() },
             created: p.created, pane: p.pane.clone(), window: p.window.clone(), pid: p.pid, tool,
             status: if p.dead { "exited" } else { "waiting" }, activity: p.activity, last: "", path: p.path.clone(),
             worktree: w.path.clone(), main_checkout: wi == 0, branch: w.branch.clone(), ahead: 0,
-            hidden: hidden.contains(key), cw, ch,
+            hidden: hidden.contains(key), viewers, is_self: !self_session.is_empty() && p.session == self_session,
         })
     }
     out
@@ -473,6 +469,9 @@ ps -e -o pid= -o ppid= -o args= 2>/dev/null
 printf '\n--fc-section--\n'
 if git -C "$root" rev-parse -q --verify refs/heads/main >/dev/null 2>&1; then echo main
 elif git -C "$root" rev-parse -q --verify refs/heads/master >/dev/null 2>&1; then echo master; fi
+printf '\n--fc-section--\n'
+# the session fastcode itself runs in (only on the server $TMUX names)
+if [ -n "$TMUX_PANE" ] && [ -z "$FASTCODE_TMUX_SOCKET" ]; then tmux display-message -p -t "$TMUX_PANE" '#{session_name}' 2>/dev/null; fi
 "#
 
 priv const DETAILS: str = r#"
@@ -530,7 +529,8 @@ pub fn list_agents(root: str, config: str, prefix: [str]) -> AgentList needs { s
     if worktrees.is_empty() { worktrees.push(Worktree { path: root.clone() }) }
     let base = sec[5].trim()
     let prefs = load_prefs(config)
-    let agents = build_agents(root, own_pid, worktrees, parse_panes(sec[2]), parse_clients(sec[3]), parse_ps(sec[4]), prefs.hidden)
+    let self_session = if sec.len() > 6 { sec[6].trim() } else { "" }
+    let agents = build_agents(root, own_pid, self_session, worktrees, parse_panes(sec[2]), parse_clients(sec[3]), parse_ps(sec[4]), prefs.hidden)
     if !agents.is_empty() {
         let dargs = prefix_args(prefix)
         dargs.push(base.clone())
@@ -569,12 +569,21 @@ pub fn set_hidden(root: str, config: str, prefix: [str], key: str, hide: bool) -
 
 /// The x: kills an agent's tmux session. Only sessions that are agents of this project can be
 /// killed. The worktree and branch stay.
-pub fn kill_agent(root: str, config: str, prefix: [str], session: str) -> AgentDone needs { std.sys.Process, std.sys.Fs } {
+/// The session fastcode runs in, or one that a terminal is showing right now, is only killed
+/// with `force` (the page asks a second time).
+pub fn kill_agent(root: str, config: str, prefix: [str], session: str, force: bool) -> AgentDone needs { std.sys.Process, std.sys.Fs } {
     if !valid_session_name(session) { return AgentDone { ok: false, message: "bad session name" } }
     let list = list_agents(root, config, prefix)
     let known = false
-    for a in list.agents { if a.session == session { known = true } }
+    let risky = false
+    for a in list.agents {
+        if a.session == session {
+            known = true
+            if a.is_self || a.viewers > 0 { risky = true }
+        }
+    }
     if !known { return AgentDone { ok: false, message: "no agent session \"$session\" in this project" } }
+    if risky && !force { return AgentDone { ok: false, message: "needs confirmation: fastcode runs in \"$session\" or a terminal is showing it" } }
     let argv: Vec<str> = ["tmux"]
     for p in prefix { argv.push(p.clone()) }
     argv.push("kill-session")

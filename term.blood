@@ -86,8 +86,6 @@ pub struct Upgrade {
     quit: bool = false
     /// `tmux=<session>`: attach to that tmux session instead of starting a shell.
     tmux: str = ""
-    /// `ignore=1`: attach with `ignore-size` (the user's own terminal is on that session).
-    ignore: bool = false
 }
 
 /// Parses the request head `head` (up to, not including, the blank line).
@@ -116,7 +114,6 @@ pub fn parse_upgrade(head: str) -> Upgrade {
                         "cols" => u.cols = clamp_dim(std.num.parse_u64(p.value) ?? 80)
                         "rows" => u.rows = clamp_dim(std.num.parse_u64(p.value) ?? 24)
                         "tmux" => u.tmux = p.value
-                        "ignore" => u.ignore = p.value == "1"
                         _ => {}
                     }
                 }
@@ -203,18 +200,15 @@ priv fn interest(read: bool, write: bool) -> std.sys.Interest {
 
 // ---------- agent terminals ----------
 
-/// `tmux attach` for an agent terminal. fastcode attaches straight to the agent's session (no
-/// extra session, so nothing can leak and the status bar is the user's own). While the user's
-/// own terminal is on that session (`ignore`), fastcode's client gets the `ignore-size` flag, so
-/// the user's terminal alone decides the window size and fastcode shows the window at exactly
-/// that size. Otherwise it attaches as a normal client and tmux sizes the window to fastcode
-/// (tmux skips `ignore-size` clients whenever any normal client is attached anywhere on the
-/// server, so the flag can't be used then). Detaching leaves the agent running.
-pub fn tmux_attach_args(prefix: [str], session: str, ignore: bool) -> Vec<str> {
+/// `tmux attach` for an agent terminal: a normal client straight on the agent's session (no
+/// extra session, so nothing can leak and the status bar is the user's own). With tmux's
+/// default `window-size latest`, the window follows whichever client was used last: fastcode
+/// while you use the Agents view, your own terminal when you type there. The xterm always
+/// fills the view. Detaching leaves the agent running.
+pub fn tmux_attach_args(prefix: [str], session: str) -> Vec<str> {
     let a: Vec<str> = []
     for p in prefix { a.push(p.clone()) }
     a.push("attach-session")
-    if ignore { a.push("-f"); a.push("ignore-size") }
     a.push("-t")
     a.push("=$session")
     a
@@ -370,7 +364,7 @@ priv fn conn_readable(mut c: Conn, cfg: TermConfig, mut poll: std.sys.Poller, mu
                 let vars: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")]
                 let env = pty.EnvPolicy.Overlay { set: vars, unset: ["TMUX", "TMUX_PANE"] }
                 let opts = pty.SpawnOptions { cwd: cfg.root.clone(), env, size: pty.WinSize.new(u.rows, u.cols) }
-                let p = pty.Pty.spawn("tmux", tmux_attach_args(cfg.tmux, u.tmux, u.ignore), opts) catch {
+                let p = pty.Pty.spawn("tmux", tmux_attach_args(cfg.tmux, u.tmux), opts) catch {
                     std.sys.IoError { kind, .. } => {
                         http.ws_encode_frame_into(mut c.tx, true, 2u8, "\r\nfastcode: cannot start tmux: $kind\r\n", .None)
                         text_frame(mut c, "x-1")

@@ -19,10 +19,12 @@ const card = name => page.locator("#ag-cards .ag-card", { has: page.locator(".nm
 const cardStatus = name => card(name).getAttribute("class").then(c => (c.match(/working|waiting|exited/) || [""])[0]).catch(() => "");
 // what the selected agent's xterm shows
 const screen = () => page.evaluate(() => { const x = AG.terms.get(AG.sel); if (!x) return ""; const t = x.h.term, bf = t.buffer.active; let s = ""; for (let i = 0; i < t.rows; i++) { const l = bf.getLine(bf.viewportY + i); s += (l ? l.translateToString(true) : "") + "\n"; } return s; });
-const xsize = () => page.evaluate(() => { const x = AG.terms.get(AG.sel); return x ? [x.h.term.cols, x.h.term.rows] : null; });
 // fastcode's own tmux clients: `tmux -L <sock> attach-session ...` processes (the test's "user
 // terminal" uses `attach`)
 const ourClients = () => { try { return execFileSync("pgrep", ["-af", `tmux -L ${sock} attach-session`], { encoding: "utf8" }).split("\n").filter(Boolean); } catch (_) { return []; } };
+// the xterm fills its panel: less than one cell of space left over, in both directions
+const fills = () => page.evaluate(() => { const x = AG.terms.get(AG.sel); if (!x) return { ok: false }; const t = x.h.term, sc = x.h.screenSize(), W = x.pane.clientWidth, H = x.pane.clientHeight, cw = sc.w / t.cols, ch = sc.h / t.rows, dw = W - sc.w, dh = H - sc.h; return { ok: dw >= 0 && dh >= 0 && dw < cw + 1 && dh < ch + 1, cols: t.cols, rows: t.rows, W, H, dw: Math.round(dw), dh: Math.round(dh) }; });
+const winOf = s => tm("display", "-p", "-t", s, "#{window_width}x#{window_height}").trim();
 const flagsOf = s => tm("list-clients", "-F", "#{session_name} #{client_flags}").split("\n").filter(l => l.startsWith(s + " "));
 
 await page.goto(url, { waitUntil: "domcontentloaded" });
@@ -61,10 +63,16 @@ check("clicking a card opens its live terminal", await waitFor(async () => (awai
 const firstOpen = Date.now() - t0;
 check("the header and footer describe the agent", (await page.textContent("#ag-hd-name")) === "ag-main" && (await page.textContent("#ag-ft")).includes("tmux ag-main") && (await page.textContent("#ag-ft")).includes("branch main"));
 check("the tmux status bar is there (the real terminal)", await waitFor(async () => (await screen()).includes("[ag-main]")));
-// the user's own client is 100x30: fastcode takes exactly that size and doesn't resize the window
-check("with the user's terminal attached, the xterm takes its size", await waitFor(async () => JSON.stringify(await xsize()) === "[100,30]"), JSON.stringify(await xsize()));
-check("…and the window keeps the user's size", tm("display", "-p", "-t", "ag-main", "#{window_width}x#{window_height}").trim() === "100x29", tm("display", "-p", "-t", "ag-main", "#{window_width}x#{window_height}"));
-check("fastcode's tmux client has ignore-size", flagsOf("ag-main").some(l => l.includes("ignore-size")), flagsOf("ag-main"));
+check("the terminal fills the centre panel", await waitFor(async () => (await fills()).ok), JSON.stringify(await fills()));
+let f = await fills();
+check("fastcode attaches as a normal client (no ignore-size)", flagsOf("ag-main").length === 2 && flagsOf("ag-main").every(l => !l.includes("ignore-size")), flagsOf("ag-main"));
+check("the window follows fastcode while it is the active client", await waitFor(async () => winOf("ag-main") === `${f.cols}x${f.rows - 1}`), `${JSON.stringify(f)} vs ${winOf("ag-main")}`);
+await page.setViewportSize({ width: 1200, height: 760 });
+check("a resized page re-fits the terminal", await waitFor(async () => { const g = await fills(); return g.ok && g.cols < f.cols; }), JSON.stringify(await fills()));
+f = await fills();
+check("…and tmux follows", await waitFor(async () => winOf("ag-main") === `${f.cols}x${f.rows - 1}`), `${JSON.stringify(f)} vs ${winOf("ag-main")}`);
+await page.setViewportSize({ width: 1500, height: 900 });
+await waitFor(async () => (await fills()).cols > f.cols);
 // typing reaches the agent
 await page.keyboard.type("work 3"); await page.keyboard.press("Enter");
 check("keystrokes reach the agent", await waitFor(async () => tm("capture-pane", "-p", "-t", "ag-main").includes("Working"), 5000));
@@ -78,12 +86,13 @@ t0 = Date.now();
 await card("Docs writer").click();
 check("switching opens the other agent", await waitFor(async () => (await screen()).includes("[ag-two]")));
 const secondOpen = Date.now() - t0;
-const sz = await xsize(), win = tm("display", "-p", "-t", "ag-two", "#{window_width}x#{window_height}").trim();
-check("…attached as a normal client", flagsOf("ag-two").length === 1 && !flagsOf("ag-two")[0].includes("ignore-size"), flagsOf("ag-two"));
-check("with no other client, the window takes fastcode's size", await waitFor(async () => tm("display", "-p", "-t", "ag-two", "#{window_width}x#{window_height}").trim() === `${sz[0]}x${sz[1] - 1}`), `${JSON.stringify(sz)} vs ${win}`);
+check("the other agent's terminal fills the panel too", await waitFor(async () => (await fills()).ok), JSON.stringify(await fills()));
+const f2 = await fills();
+check("…and its window takes that size", await waitFor(async () => winOf("ag-two") === `${f2.cols}x${f2.rows - 1}`), `${JSON.stringify(f2)} vs ${winOf("ag-two")}`);
 t0 = Date.now();
 await card("ag-main").click();
 check("switching back shows the kept terminal", await waitFor(async () => (await screen()).includes("[ag-main]")));
+check("…filling the panel", (await fills()).ok, JSON.stringify(await fills()));
 const back = Date.now() - t0;
 console.log(`switch times: first open ${firstOpen} ms, another agent ${secondOpen} ms, back to a kept one ${back} ms`);
 check("switching back to a kept terminal is quick", back < 500, back);
@@ -114,10 +123,17 @@ await sleep(1100);  // session_created has one-second resolution
 tm("new-session", "-d", "-s", "ag-two", "-x", "120", "-y", "36", "-c", `${root}-wt/two`, `node ${bin}/codex`);
 check("a new session with a hidden session's name is shown", await waitFor(async () => (await names()).includes("ag-two"), 8000), await names());
 
-/* x: kill, with a confirm */
+/* x: kill, with a confirm; an extra warning when someone is looking at the session */
+await card("ag-main").hover();
+await card("ag-main").locator("[data-act=kill]").click();
+check("killing a session a terminal is showing warns", (await page.textContent("#ag-confirm")).includes("showing this session right now") && (await page.textContent("#ag-c-yes")) === "Kill anyway", await page.textContent("#ag-confirm"));
+await page.click("#ag-c-no");
+const unforced = await page.evaluate(async () => { const r = await fetch(api("/api/agents/kill", { q: "ag-main" }), { method: "POST" }); return r.json(); });
+check("…and the server refuses it without the second confirmation", !unforced.ok && sessions().includes("ag-main"), JSON.stringify(unforced));
+
 await card("ag-one").hover();
 await card("ag-one").locator("[data-act=kill]").click();
-check("x asks for confirmation", await page.isVisible("#ag-confirm") && (await page.textContent("#ag-confirm")).includes("ag-one") && (await page.textContent("#ag-confirm")).includes("worktree and branch are kept"));
+check("x asks for confirmation, naming the session", await page.isVisible("#ag-confirm") && (await page.textContent("#ag-confirm-msg")).startsWith("Kill tmux session ag-one?") && (await page.textContent("#ag-confirm")).includes("worktree and branch are kept") && !(await page.textContent("#ag-confirm")).includes("⚠"), await page.textContent("#ag-confirm"));
 await page.click("#ag-c-no");
 check("cancel keeps the session", !(await page.isVisible("#ag-confirm")) && sessions().includes("ag-one"));
 await card("ag-one").hover();

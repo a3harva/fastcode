@@ -57,29 +57,28 @@ panel's) on the terminal server's WebSocket with `tmux=<session>`, which runs
 and your tmux status bar, with no restyling, and you type straight into it. These terminals are
 separate from the bottom panel's.
 
-**Sizing.** fastcode attaches straight to the agent's session. There is no grouped `fc-view-*`
-session, so nothing can leak and the status bar shows your session's real name.
+**Sizing.** The terminal always fills the centre panel, width and height: it is re-fitted when
+it is shown, when you switch agents and whenever the panel resizes, and it has no scrollback
+of its own (tmux keeps the history), so no cells go to a scrollbar. fastcode attaches straight
+to the agent's session as a normal client. There is no grouped `fc-view-*` session, so nothing
+can leak and the status bar shows your session's real name. With tmux's default
+`window-size latest`, the window takes the size of the client used last: fastcode's while you
+use the Agents view, your own terminal's again when you type there. Both agents redraw on the
+change.
 
-- *While your own terminal is attached to that session*, fastcode's client gets the tmux client
-  flag `ignore-size`, so your terminal alone decides the window size. The xterm takes exactly
-  your client's columns and rows (from `tmux list-clients`) and scales its font down if that
-  doesn't fit, so lines wrap exactly as in your terminal and nothing resizes under you.
-- *Otherwise* fastcode attaches as a normal client, fills the centre, and tmux sizes the window
-  to it. `ignore-size` can't be used here: tmux 3.4 skips `ignore-size` clients whenever any
-  normal client is attached anywhere on the server (`ignore_client_size` in `resize.c`), so the
-  window would stay at its old size.
+Earlier builds attached with the client flag `ignore-size` and gave the xterm your own
+terminal's exact size. That left an empty strip beside the terminal whenever the sizes
+differed, and tmux 3.4 ignores `ignore-size` clients altogether whenever any normal client is
+attached anywhere on the server (`ignore_client_size` in `resize.c`). A grouped session
+(`new-session -t`) doesn't help either: the windows are still shared, so the size follows the
+same rule, and it adds a session that can leak.
 
-fastcode tells its own clients apart from yours by their parent process (the tmux client is
-fastcode's child) or the `ignore-size` flag. When that changes (you attach or detach your
-terminal), the view reattaches in the other mode at the next poll.
-
-A grouped session (`new-session -t`) was considered and rejected: the windows are still shared,
-so the size fight is the same; it adds a session that can leak; and its status bar shows the
-group's name instead of yours.
+fastcode tells its own tmux clients apart from yours by their parent process (the tmux client
+is fastcode's child). That count is what the kill confirmation warns about.
 
 **Switching** between agents keeps the four most recently viewed terminals attached and
-hidden. Measured in `tests/e2e/agents-run.sh`: a first open takes about 150–350 ms (load the
-xterm, attach, first redraw); switching back to a kept one is under 100 ms.
+hidden. Measured in `tests/e2e/agents-run.sh`: a first open takes about 130–350 ms (load the
+xterm, attach, first redraw), and switching back to a kept one about 80–120 ms.
 
 **Detaching.** Leaving the view, closing the page or dropping the WebSocket hangs up the tmux
 client (the terminal server sends SIGHUP to the pty instead of keeping it, as it does for
@@ -96,9 +95,14 @@ terminal server apply as for any terminal.
   `agents.json` in the config folder, `{"hidden": ["<session>@<session_created>"]}`, so a new
   session that reuses the name shows up again. Keys of sessions that no longer exist are
   dropped on the next change. The eye in the Completed list brings an agent back.
-- **x**: *kill*. A popover asks "Kill tmux session X? Its worktree and branch are kept.", then
-  fastcode runs `tmux kill-session -t =X`. The server only kills sessions that are agents of
-  the opened folder. It works from the cards, the header and the Completed list. On an exited
+- **x**: *kill*. A popover names the session ("Kill tmux session X?", with the card's name, the
+  tool and the worktree; "Its worktree and branch are kept."), then fastcode runs
+  `tmux kill-session -t =X`. The server only kills sessions that are agents of the opened
+  folder. Two cases get an extra warning and a **Kill anyway** button, and the server refuses
+  them without that second confirmation (`force=1`):
+  - the session fastcode itself runs in (from `$TMUX_PANE`);
+  - a session that another terminal is showing right now (a tmux client that isn't
+    fastcode's), which may be the terminal you are using. It works from the cards, the header and the Completed list. On an exited
   card, both buttons just dismiss it.
 
 ## Fonts and colours

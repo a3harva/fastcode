@@ -132,13 +132,15 @@ tmux set -t search-perf @fastcode_name "File search"   # optional: a nicer card 
   meaningful line of the pane; worktree and branch chips. The view polls every 2 seconds, only
   while it is open. An agent whose session ends stays as *exited* until dismissed.
 - **Terminal** (centre): the real tmux session in xterm.js, with the agent's own UI and your
-  tmux status bar. While your own terminal is attached to that session, fastcode takes its
-  exact size (scaling the font to fit) and never resizes the window; otherwise it fills the
-  centre and tmux follows it. Leaving the view only detaches.
+  tmux status bar, filling the whole centre. tmux sizes the window to whichever terminal you
+  used last (`window-size latest`): fastcode here, your own terminal when you type there.
+  Leaving the view only detaches.
 - **Eye**: marks the agent completed and moves it to **Completed agents** at the bottom
   (collapsed). Stored in `agents.json` in the config folder, per session name and creation time.
   The eye in the Completed list brings it back.
-- **x**: after a confirm, `tmux kill-session`. Its worktree and branch are kept.
+- **x**: after a confirm that names the session, `tmux kill-session`. Its worktree and branch
+  are kept. Killing the session fastcode runs in, or one another terminal is showing, needs a
+  second "Kill anyway".
 
 Keys in the view: ↑/↓ (or J/K) pick a card, Enter focuses its terminal, Ctrl+Shift+A goes back
 to the code. Details, the status rules and the tmux sizing choice: [docs/agents.md](docs/agents.md).

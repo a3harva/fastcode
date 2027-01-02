@@ -558,7 +558,7 @@ body.agents .main-top-bar-spacer { display: none; }
 #ag-hd .meta { color: var(--dim); display: flex; gap: 7px; align-items: center; white-space: nowrap; overflow: hidden; }
 #ag-hd .grow { flex: 1; }
 #ag-term { flex: 1; min-height: 0; position: relative; overflow: hidden; background: var(--bg); }
-#ag-term .agpane { position: absolute; inset: 6px 8px; overflow: hidden; }
+#ag-term .agpane { position: absolute; inset: 4px 0 0 6px; overflow: hidden; }
 #ag-term .agpane[hidden] { display: none; }
 #ag-ft { height: 26px; flex: none; display: flex; align-items: center; gap: 16px; padding: 0 12px; border-top: 1px solid var(--line); background: var(--bg2); font: 11px var(--mono); color: var(--dim); overflow: hidden; white-space: nowrap; }
 #ag-ft b { color: var(--fg); font-weight: 500; }
@@ -618,7 +618,8 @@ body.agents .main-top-bar-spacer { display: none; }
 .ag-note { color: var(--faint); font-size: 12px; padding: 18px 6px; text-align: center; }
 #ag-confirm { position: fixed; z-index: 90; width: 280px; background: var(--bg3); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow); padding: 12px; font: 12px var(--ui); }
 #ag-confirm p { margin: 0 0 10px; color: var(--fg); line-height: 1.5; }
-#ag-confirm code { font-family: var(--mono); color: var(--accent-fg); }
+#ag-confirm code { font-family: var(--mono); color: var(--accent-fg); font-weight: 600; }
+#ag-confirm .warn { display: block; margin-top: 8px; padding: 6px 8px; border-left: 3px solid var(--err); background: var(--bg2); color: var(--fg); }
 #ag-confirm .row { display: flex; gap: 6px; justify-content: flex-end; }
 #ag-confirm button { height: 24px; padding: 0 12px; border-radius: var(--r); border: 1px solid var(--line); background: var(--bg4); color: var(--fg); }
 #ag-confirm button.red { background: var(--err); border-color: var(--err); color: var(--on-accent, #fff); }
@@ -3105,9 +3106,9 @@ async function gotoVia(t, method) {
 /* ---------- Agents view: AI coding agents running in tmux (agents.blood, docs/agents.md) ---------- */
 // Cards on the right come from GET /api/agents, polled every 2 s while the view is open. The
 // centre is the agent's real tmux session: an xterm on the terminal server (term.blood) with
-// `tmux=<session>`, which attaches a tmux client with the `ignore-size` flag. When the user's own
-// terminal is attached too, the xterm takes that client's exact size (scaling its font to fit),
-// so the agent looks exactly as it does there; otherwise it fills the stage and tmux follows it.
+// `tmux=<session>`, which attaches a normal tmux client. The xterm always fills the centre; with
+// tmux's `window-size latest` the window follows fastcode while you use it here, and the user's
+// own terminal when they type there.
 const AG = { list: null, sel: "", timer: 0, terms: new Map(), gone: new Map(), since: new Map(), open: false, confirm: null, inflight: false, t0: 0 };
 const AG_KEEP = 4;   // xterms kept attached (hidden) for quick switching back
 const AG_SVG = {
@@ -3201,19 +3202,17 @@ function agDrawStage() {
 }
 async function agShowTerm(a) {
   let x = AG.terms.get(a.pane);
-  // attach with ignore-size only while the user's own terminal is on the session (see term.blood)
-  if (x && x.ignore !== !!a.cw && a.status !== "exited") { agDropTerm(a.pane, x); x = null; }
   if (a.status === "exited" && !x) { for (const y of AG.terms.values()) y.pane.hidden = true; return; }
   if (!x) {
     if (!S.termPort) { toast("Terminals are not available"); return; }
     await loadTermJs();
     if (AG.terms.has(a.pane) || AG.sel !== a.pane || !AG.open) { if (AG.terms.has(a.pane)) agShowTerm(a); return; }
     const pane = document.createElement("div"); pane.className = "agpane"; $("#ag-term").appendChild(pane);
-    x = { pane, session: a.session, used: 0, t: performance.now(), ignore: !!a.cw };
+    x = { pane, session: a.session, used: 0, t: performance.now() };
     const tf = termFont();
     x.h = FCT.create(pane, {
-      url: (s, c, r) => `ws://${location.hostname}:${S.termPort}/term?t=${TOKEN}&tmux=${encodeURIComponent(a.session)}${x.ignore ? "&ignore=1" : ""}&cols=${c}&rows=${r}`,
-      theme: termTheme(), fontFamily: tf.family, fontSize: tf.size,
+      url: (s, c, r) => `ws://${location.hostname}:${S.termPort}/term?t=${TOKEN}&tmux=${encodeURIComponent(a.session)}&cols=${c}&rows=${r}`,
+      theme: termTheme(), fontFamily: tf.family, fontSize: tf.size, scrollback: 0,   // tmux keeps the history
       onLink: uri => window.open(uri, "_blank", "noopener"),
     });
     AG.terms.set(a.pane, x);
@@ -3223,36 +3222,18 @@ async function agShowTerm(a) {
   }
   x.used = performance.now();
   for (const [p, y] of AG.terms) y.pane.hidden = p !== a.pane;
-  agSize(x, a);
+  agSize(x);
   if (!x.shown) { x.shown = true; }
 }
 function agDropTerm(pane, x) { try { x.h.kill(); x.h.dispose(); } catch (_) {} x.pane.remove(); AG.terms.delete(pane); }
-// Size the agent's xterm: the user's own tmux client size when one is attached (font scaled to
-// fit), else the whole stage.
-function agSize(x, a) {
+// The agent's xterm fills the centre: fit on show, on switching, and whenever the panel resizes.
+function agSize(x) {
   requestAnimationFrame(() => {
     if (x.pane.hidden || !x.pane.isConnected) return;
-    const tf = termFont(), W = x.pane.clientWidth, H = x.pane.clientHeight;
-    if (a.cw && a.ch) {
-      const key = `${a.cw}x${a.ch}:${W}x${H}:${tf.size}`;
-      if (x.sized === key) return;
-      let size = tf.size;
-      x.h.setFont(tf.family, size); x.h.resize(a.cw, a.ch);
-      for (let i = 0; i < 3; i++) {
-        const s = x.h.screenSize(); if (!s.w || !s.h) break;
-        const k = Math.min(1, W / s.w, H / s.h);
-        if (k >= 0.999) break;
-        const next = Math.max(5, Math.floor(size * k * 4) / 4);
-        if (next === size) break;
-        size = next; x.h.setFont(null, size);
-      }
-      x.sized = key;
-    } else {
-      const key = `fit:${W}x${H}:${tf.size}`;
-      if (x.sized === key) return;
-      x.h.setFont(tf.family, tf.size); x.h.fit();
-      x.sized = key;
-    }
+    const tf = termFont(), key = `${x.pane.clientWidth}x${x.pane.clientHeight}:${tf.family}:${tf.size}`;
+    if (x.sized === key) return;
+    x.h.setFont(tf.family, tf.size); x.h.fit();
+    x.sized = key;
   });
 }
 function agSelect(pane, focus = true) {
@@ -3285,7 +3266,13 @@ async function agSetHidden(a, hide) {
 function agAskKill(a, btn) {
   if (a.status === "exited") { AG.gone.delete(a.pane); if (AG.sel === a.pane) AG.sel = ""; agDraw(); return; }
   AG.confirm = a;
-  $("#ag-confirm-msg").innerHTML = `Kill tmux session <code>${esc(a.session)}</code>?<br><span style="color:var(--dim)">This stops <b>${esc(a.name)}</b> (${esc(a.tool)}). Its worktree and branch are kept.</span>`;
+  const warn = [];
+  if (a.is_self) warn.push(`This is the tmux session <b>fastcode itself runs in</b>: killing it stops this editor too.`);
+  if (a.viewers) warn.push(`${a.viewers === 1 ? "A terminal is" : a.viewers + " terminals are"} showing this session right now (maybe the one you are using).`);
+  $("#ag-confirm-msg").innerHTML = `Kill tmux session <code>${esc(a.session)}</code>${a.name !== a.session ? ` (“${esc(a.name)}”)` : ""}?<br><span style="color:var(--dim)">This stops the ${esc(a.tool)} agent in ${esc(agWorktree(a).path)}. Its worktree and branch are kept.</span>` +
+    warn.map(w => `<span class="warn">⚠ ${w}</span>`).join("");
+  AG.force = warn.length > 0;
+  $("#ag-c-yes").textContent = warn.length ? "Kill anyway" : "Kill session";
   const c = $("#ag-confirm"), r = btn.getBoundingClientRect();
   c.hidden = false;
   c.style.top = Math.min(r.bottom + 6, innerHeight - c.offsetHeight - 8) + "px";
@@ -3295,7 +3282,7 @@ function agAskKill(a, btn) {
 function agConfirmClose() { AG.confirm = null; $("#ag-confirm").hidden = true; }
 async function agKill() {
   const a = AG.confirm; agConfirmClose(); if (!a) return;
-  const r = await postJSON("/api/agents/kill", { q: a.session }, "");
+  const r = await postJSON("/api/agents/kill", { q: a.session, force: AG.force ? "1" : "0" }, "");
   if (!r.ok || !r.json.ok) { toast("Could not kill " + a.session + ": " + ((r.json && r.json.message) || r.status)); return; }
   for (const b of agAll()) if (b.session === a.session) b.killed = true;
   for (const [p, b] of [...AG.gone]) if (b.session === a.session) AG.gone.delete(p);
@@ -3325,8 +3312,8 @@ $("#ag-hd-kill").onclick = e => { const a = agFind(AG.sel); if (a) agAskKill(a, 
 $("#ag-c-no").onclick = agConfirmClose;
 $("#ag-c-yes").onclick = agKill;
 addEventListener("mousedown", e => { if (AG.confirm && !e.target.closest("#ag-confirm") && !e.target.closest("[data-act=kill],#ag-hd-kill")) agConfirmClose(); }, true);
-addEventListener("resize", () => { if (AG.open) { const a = agFind(AG.sel), x = AG.terms.get(AG.sel); if (a && x) agSize(x, a); } });
-new ResizeObserver(() => { if (AG.open) { const a = agFind(AG.sel), x = AG.terms.get(AG.sel); if (a && x) agSize(x, a); } }).observe($("#ag-term"));
+addEventListener("resize", () => { if (AG.open) { const a = agFind(AG.sel), x = AG.terms.get(AG.sel); if (a && x) agSize(x); } });
+new ResizeObserver(() => { if (AG.open) { const a = agFind(AG.sel), x = AG.terms.get(AG.sel); if (a && x) agSize(x); } }).observe($("#ag-term"));
 function agKey(e) {
   // ↑/↓ (or j/k) pick the previous/next card when the keyboard is not in the terminal
   if (e.key === "Escape" && AG.confirm) { agConfirmClose(); return true; }
@@ -4234,7 +4221,7 @@ ${d.join(`
 .xterm .xterm-scrollable-element > .shadow.top.left {
 	box-shadow: var(--vscode-scrollbar-shadow, #000) 6px 0 6px -6px inset;
 }
-`;var Il=!1,Rp=new TextEncoder,Dp=65536;function Ap(e,t){if(!Il){let a=document.createElement("style");a.textContent=Ol,document.head.appendChild(a),Il=!0}let i=new Va({allowProposedApi:!0,cursorBlink:!0,scrollback:1e4,fontFamily:t.fontFamily,fontSize:t.fontSize||13,lineHeight:1.2,theme:t.theme,macOptionIsMeta:!0,drawBoldTextInBrightColors:!1,minimumContrastRatio:1}),s=new Ga;i.loadAddon(s);let r=new Pl;i.loadAddon(r),i.unicode.activeVersion="11",i.loadAddon(new _l((a,d)=>{t.onLink?t.onLink(d,a):window.open(d,"_blank","noopener")})),i.open(e);let n=null;try{n=new ul,n.onContextLoss(()=>{n.dispose(),n=null}),i.loadAddon(n)}catch{n=null}try{s.fit()}catch{}let o={term:i,ws:null,sid:0,exited:!1,drawn:0,acked:0,pendingIn:[],closed:!1,lastOut:0},h=a=>{if(o.exited)return;let d=typeof a=="string"?Rp.encode(a):a;o.ws&&o.ws.readyState===1?o.ws.send(d):o.pendingIn.push(d)};i.onData(a=>h(a)),i.onBinary(a=>{let d=new Uint8Array(a.length);for(let c=0;c<a.length;c++)d[c]=a.charCodeAt(c)&255;h(d)}),i.onTitleChange(a=>t.onTitle&&t.onTitle(a)),i.onResize(({cols:a,rows:d})=>{o.ws&&o.ws.readyState===1&&o.ws.send(`r${a}x${d}`)}),i.textarea&&i.textarea.addEventListener("focus",()=>t.onFocus&&t.onFocus());function l(){if(o.closed)return;o.cols0=i.cols,o.rows0=i.rows;let a=new WebSocket(t.url(o.sid,i.cols,i.rows));a.binaryType="arraybuffer",o.ws=a,o.drawn=0,o.acked=0;let d=o.sid!==0;a.onopen=()=>{(i.cols!==o.cols0||i.rows!==o.rows0)&&a.send(`r${i.cols}x${i.rows}`);for(let c of o.pendingIn.splice(0))a.send(c)},a.onmessage=c=>{if(typeof c.data=="string"){let f=c.data[0];if(f==="s"){let p=+c.data.slice(1);d&&p===o.sid&&i.reset(),d=!1,o.sid=p,t.onSid&&t.onSid(p)}else if(f==="x"){o.exited=!0;let p=+c.data.slice(1);i.write(`\r
+`;var Il=!1,Rp=new TextEncoder,Dp=65536;function Ap(e,t){if(!Il){let a=document.createElement("style");a.textContent=Ol,document.head.appendChild(a),Il=!0}let i=new Va({allowProposedApi:!0,cursorBlink:!0,scrollback:t.scrollback??1e4,fontFamily:t.fontFamily,fontSize:t.fontSize||13,lineHeight:1.2,theme:t.theme,macOptionIsMeta:!0,drawBoldTextInBrightColors:!1,minimumContrastRatio:1}),s=new Ga;i.loadAddon(s);let r=new Pl;i.loadAddon(r),i.unicode.activeVersion="11",i.loadAddon(new _l((a,d)=>{t.onLink?t.onLink(d,a):window.open(d,"_blank","noopener")})),i.open(e);let n=null;try{n=new ul,n.onContextLoss(()=>{n.dispose(),n=null}),i.loadAddon(n)}catch{n=null}try{s.fit()}catch{}let o={term:i,ws:null,sid:0,exited:!1,drawn:0,acked:0,pendingIn:[],closed:!1,lastOut:0},h=a=>{if(o.exited)return;let d=typeof a=="string"?Rp.encode(a):a;o.ws&&o.ws.readyState===1?o.ws.send(d):o.pendingIn.push(d)};i.onData(a=>h(a)),i.onBinary(a=>{let d=new Uint8Array(a.length);for(let c=0;c<a.length;c++)d[c]=a.charCodeAt(c)&255;h(d)}),i.onTitleChange(a=>t.onTitle&&t.onTitle(a)),i.onResize(({cols:a,rows:d})=>{o.ws&&o.ws.readyState===1&&o.ws.send(`r${a}x${d}`)}),i.textarea&&i.textarea.addEventListener("focus",()=>t.onFocus&&t.onFocus());function l(){if(o.closed)return;o.cols0=i.cols,o.rows0=i.rows;let a=new WebSocket(t.url(o.sid,i.cols,i.rows));a.binaryType="arraybuffer",o.ws=a,o.drawn=0,o.acked=0;let d=o.sid!==0;a.onopen=()=>{(i.cols!==o.cols0||i.rows!==o.rows0)&&a.send(`r${i.cols}x${i.rows}`);for(let c of o.pendingIn.splice(0))a.send(c)},a.onmessage=c=>{if(typeof c.data=="string"){let f=c.data[0];if(f==="s"){let p=+c.data.slice(1);d&&p===o.sid&&i.reset(),d=!1,o.sid=p,t.onSid&&t.onSid(p)}else if(f==="x"){o.exited=!0;let p=+c.data.slice(1);i.write(`\r
 \x1B[2m[process exited${p>=0?" with code "+p:""}]\x1B[0m\r
 `),t.onExit&&t.onExit(p)}return}let u=new Uint8Array(c.data);o.lastOut=performance.now(),i.write(u,()=>{o.drawn+=u.length,o.drawn-o.acked>=Dp&&a.readyState===1&&(a.send("a"+(o.drawn-o.acked)),o.acked=o.drawn)})},a.onclose=()=>{o.closed||o.exited||setTimeout(l,300)}}return l(),{term:i,T:o,fit(){try{s.fit()}catch{}},focus(){i.focus()},write(a){h(a)},paste(a){i.paste(a)},clear(){i.clear()},get sid(){return o.sid},get exited(){return o.exited},setTheme(a){i.options.theme=a},setFontSize(a){i.options.fontSize=a;try{s.fit()}catch{}},setFont(a,d){a&&(i.options.fontFamily=a),d&&(i.options.fontSize=d)},resize(a,d){(a!==i.cols||d!==i.rows)&&i.resize(a,d)},proposed(){try{return s.proposeDimensions()||null}catch{return null}},screenSize(){let a=i.element&&i.element.querySelector(".xterm-screen");return a?{w:a.offsetWidth,h:a.offsetHeight}:{w:0,h:0}},kill(){o.ws&&o.ws.readyState===1&&!o.exited&&o.ws.send("k")},dispose(){o.closed=!0;try{o.ws&&o.ws.close()}catch{}n&&n.dispose(),i.dispose()},detach(){o.closed=!0;try{o.ws&&o.ws.close()}catch{}},renderer:()=>n?"webgl":"dom"}}return ql(Bp);})();
 /*! Bundled license information:
