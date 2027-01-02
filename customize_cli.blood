@@ -133,7 +133,7 @@ pub fn write_agent_guide(dir: str) needs { std.sys.Fs } {
     let text = "$GUIDE_MARKER\n\n${guide_text(dir)}"
     let _ = try {
         std.sys.Fs.make_dir_all(std.path.join(dir, "themes"))?
-        let existing = std.sys.Fs.read_text(path) catch { _ => "" }
+        let existing = read_small(path) ?? ""
         if existing.is_empty() || (existing.starts_with(GUIDE_MARKER) && existing != text) {
             std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
         }
@@ -246,7 +246,7 @@ pub fn customize_command(argv: Vec<str>) -> Option<u8> needs { std.sys.Host } {
                 return .Some(1)
             }
             let path = std.path.join(dir, "settings.json")
-            let current = std.sys.Fs.read_text(path) catch { _ => "" }
+            let current = read_small(path) ?? ""
             let next = settings_with(current, "theme", arg) catch {
                 std.json.Bad { .. } => {
                     out("fastcode: $path is not valid JSON; fix or delete it first\n")
@@ -304,11 +304,9 @@ pub fn customize_command(argv: Vec<str>) -> Option<u8> needs { std.sys.Host } {
             // Files named on the command line, possibly outside the config folder.
             for k in 2..argv.len() {
                 let p = argv[k].clone()
-                let text = std.sys.Fs.read_text(p) catch {
-                    _ => {
-                        errors.push("$p: cannot read")
-                        continue
-                    }
+                let text = read_small(p) ?? {
+                    errors.push("$p: cannot read")
+                    continue
                 }
                 let base = std.path.file_name(p) ?? p.clone()
                 let id = if base.ends_with(".json") { base[0..base.len() - 5].clone() } else { base.clone() }
