@@ -86,6 +86,12 @@ check("F12 into an installed package opens its types read-only", await cm(() => 
 check("library file is not editable", await page.$eval("#edit-switch", e => e.hidden));
 await page.keyboard.press("Alt+ArrowLeft");
 await page.waitForFunction(() => S.active.path === "src/service.ts");
+await at(27, 4);
+await page.keyboard.press("F12");
+await page.waitForFunction(() => S.active.external && /lib\.dom\.d\.ts$/.test(S.active.path), null, { timeout: 10000 }).catch(() => {});
+check("F12 on a built-in opens TypeScript's lib.dom.d.ts read-only", await cm(() => !!S.active.external && /lib\.dom\.d\.ts$/.test(S.active.path)), await where());
+await page.keyboard.press("Alt+ArrowLeft");
+await page.waitForFunction(() => S.active.path === "src/service.ts");
 /* 4. references */
 await at(9, 20);
 await page.keyboard.press("Shift+F12");
