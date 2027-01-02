@@ -5,6 +5,8 @@ const USAGE: str = """
 
     Opens PATH (a folder or a file, default `.`) in a browser editor.
     Markdown is edited rendered, like a document; other text files as plain text.
+
+    Customising (themes, fonts, CSS; no rebuild needed). AI agents: run `fastcode guide`.
     """
 
 priv struct Args {
@@ -89,6 +91,14 @@ priv fn open_browser(url: str) needs { std.sys.Process, std.sys.Stdio } {
     }
 }
 
+/// This program's path (Linux: `/proc/<pid>/exe` of the shell's parent), or "" if unknown.
+priv fn own_exe() -> str needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["sh", "-c", "readlink \"/proc/$$PPID/exe\" 2>/dev/null"])
+    cmd.stdout = std.sys.Stream.Capture
+    let r = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return "" }
+    r.stdout.trim()
+}
+
 priv fn listen_any(preferred: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
     if preferred != 0 {
         return (http.listen(preferred)?, preferred)
@@ -155,7 +165,9 @@ priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
-        let args = parse_args(std.os.args()) catch {
+        let argv = std.os.args()
+        if customize_command(argv) is .Some(code) { return code }
+        let args = parse_args(argv) catch {
             BadArgs { message } => {
                 std.sys.Stdio.eprintln("fastcode: $message")
                 std.sys.Stdio.eprintln(USAGE)
@@ -164,6 +176,7 @@ pub fn main() -> u8 {
         }
         if args.help {
             std.sys.Stdio.eprintln(USAGE)
+            std.sys.Stdio.eprintln(CUSTOMIZE_USAGE)
             return 0
         }
         let setup = prepare(args) catch {
@@ -190,7 +203,12 @@ pub fn main() -> u8 {
         }
         let _ = try std.os.set_nonblocking(tlisten)
         let shell = std.sys.Env.var_non_empty("SHELL") ?? "/bin/bash"
-        let tcfg = TermConfig { listener: std.os.into_raw(move tlisten), token: setup.token.clone(), root: setup.root.clone(), shell, http_port: port }
+        let cfg_dir = config_dir()
+        write_agent_guide(cfg_dir)
+        let env: Vec<(str, str)> = [("FASTCODE_CONFIG_DIR", cfg_dir.clone()), ("FASTCODE_GUIDE", std.path.join(cfg_dir, "AGENTS.md"))]
+        let exe = own_exe()
+        if !exe.is_empty() { env.push(("FASTCODE_BIN", exe)) }
+        let tcfg = TermConfig { listener: std.os.into_raw(move tlisten), token: setup.token.clone(), root: setup.root.clone(), shell, http_port: port, env }
         let term_thread: Option<std.sys.Thread<u8>> = match std.sys.Thread.spawn(move tcfg, std.sys.Thread.Options { name: Option.Some("fastcode-term") }, { move c => term_serve(c) }) {
             .Ok(t) => Option.Some(t),
             .Err(e) => { let std.sys.Thread.SpawnError { .. } = move e; std.sys.Stdio.eprintln("fastcode: no terminal thread; terminals are off"); Option.None }
@@ -200,7 +218,7 @@ pub fn main() -> u8 {
         if args.open { open_browser(url) }
         // The git packages reach C (directory walking), and only `main` may provide a layer
         // that does.
-        let served: std.Result<(), str> = provide { App.Editor(setup.root.clone(), setup.token.clone(), tport) } {
+        let served: std.Result<(), str> = provide { App.Editor(setup.root.clone(), setup.token.clone(), tport, cfg_dir.clone()) } {
             let options = http.ServeOptions { config: http.Config { max_body: 64 * 1024 * 1024 } }
             try {
                 http.serve_on(listener, options, { _ => .Continue })?

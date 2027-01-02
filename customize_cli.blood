@@ -1,0 +1,336 @@
+namespace fastcode
+
+// `fastcode guide`, `fastcode config` and `fastcode theme ...`: the commands an AI agent (or a
+// person) uses to customise fastcode without touching its source. See customize.blood.
+
+pub const CUSTOMIZE_USAGE: str = """
+    fastcode guide                      how to customise fastcode (themes, fonts, CSS); start here
+    fastcode config                     the config folder and its files
+    fastcode theme list                 themes, built-in and yours; * marks the selected one
+    fastcode theme set ID               select a theme (writes settings.json)
+    fastcode theme new ID [--from ID]   write themes/ID.json with every colour, copied from a theme
+    fastcode theme show ID              a theme's full colours, as theme-file JSON
+    fastcode theme check [FILE...]      validate your themes and settings.json; exit 1 on problems
+    fastcode theme vars                 every colour a theme can set, and what it paints
+    """
+
+/// The first line of the generated AGENTS.md; a file starting with it is fastcode's to rewrite.
+pub const GUIDE_MARKER: str = "<!-- Written by fastcode on start from `fastcode guide`. Edits here are overwritten. -->"
+
+priv const GUIDE: str = """
+    # Customising fastcode
+
+    fastcode is a browser-based editor. Its look is customised through files in a config
+    folder, not in its source: **do not edit or rebuild fastcode**. Open fastcode pages pick up
+    changes to these files within about 2 seconds, with no reload.
+
+    Config folder: `{DIR}`
+    (`$$FASTCODE_CONFIG_DIR`, else `$$XDG_CONFIG_HOME/fastcode`, else `~/.config/fastcode`)
+
+    | File | Purpose |
+    |---|---|
+    | `settings.json` | `{"theme": "<id>", "fontFamily": "...", "fontSize": 14}` |
+    | `themes/<id>.json` | your themes; `<id>` is lowercase letters, digits, `-`, `_` |
+    | `custom.css` | extra CSS for anything themes can't do, applied last |
+
+    Run the commands below as `fastcode ...`. Inside fastcode's terminal, if `fastcode` is not on
+    PATH, use `"$$FASTCODE_BIN" ...` instead.
+
+    ## Change the theme
+
+    1. `fastcode theme list` shows the theme ids; `*` marks the selected one.
+    2. `fastcode theme set <id>` selects one.
+
+    If the theme asked for is not listed (for example Gruvbox, Nord, Solarized, Dracula), add it
+    first as below, then set it.
+
+    ## Add a theme
+
+    1. `fastcode theme new <id> --from github-dark` (or `--from light` for a light theme) writes
+       `themes/<id>.json` with every colour filled in.
+    2. Edit that file: set `"name"`, `"type"` (`"dark"` or `"light"`), and replace the values in
+       `"colors"` and `"terminal"` with the new palette. `fastcode theme vars` says what each
+       colour paints. Keep enough contrast between `fg`/`dim`/`faint` and the backgrounds.
+    3. `fastcode theme check`, and fix every line it prints until it prints `ok`.
+    4. `fastcode theme set <id>`.
+
+    ## Change one colour ("make the sidebar darker")
+
+    Built-in themes live inside the binary; don't edit them. Make a theme that extends the
+    current one and lists only what changes, e.g. `themes/my-dark.json`:
+
+        {"name": "My Dark", "extends": "github-dark", "colors": {"bg2": "#000000"}}
+
+    Then `fastcode theme check` and `fastcode theme set my-dark`. To change a user theme, edit
+    its file directly. Which colour paints what: the table below (the sidebar is `bg2`, the
+    editor `bg`, the status bar and tab strip `bg2`, borders `line`).
+
+    ## Fonts
+
+    In `settings.json`: `"fontFamily": "\"Fira Code\", monospace"` (a CSS font list) and
+    `"fontSize": 14` (code font size in px, 8 to 40). Keep the other keys as they are.
+
+    ## Anything else
+
+    `custom.css` is plain CSS applied after the themes, e.g. `#side { font-size: 14px; }`.
+    Use theme colours as `var(--bg2)` and so on. Prefer a theme for colour changes.
+
+    ## Check your work
+
+    `fastcode theme check` validates `settings.json` and every theme file and prints one line
+    per problem (`themes/x.json: colors.bg: not a colour: ...`). It exits 0 and prints `ok` when
+    everything is valid. A theme with problems is not offered in the editor. `fastcode theme
+    show <id>` prints a theme's final colours.
+
+    ## Theme file
+
+        {
+          "name": "Gruvbox Dark",
+          "type": "dark",
+          "extends": "github-dark",
+          "colors": { "bg": "#282828", "fg": "#ebdbb2", "k": "#fb4934" },
+          "terminal": { "red": "#cc241d", "brightRed": "#fb4934" }
+        }
+
+    - `name`: shown in the theme picker. `type`: `"dark"` or `"light"`.
+    - `extends` (optional): a theme id to start from; only the colours you list change.
+      Without it, every required colour must be set.
+    - `colors`: values are `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `hsl()`, `hsla()`,
+      `transparent`, or `var(--<another colour>)`.
+    - `terminal` (optional): the built-in terminal's colours; hex or `rgb()` only. Keys:
+      {TERMINAL}. Unset ones use a default palette for the theme's type;
+      `background`/`foreground`/`cursor` default to `bg`/`fg`/`accent-fg`.
+
+    ## Colours
+
+    {VARS}
+    """
+
+priv fn out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s))
+}
+
+/// The colour table (markdown): name, required, what it paints.
+pub fn vars_table() -> str {
+    let t = "| Colour | Required | Paints |\n|---|---|---|\n"
+    for v in theme_vars() {
+        t.push("| `${v.name}` | ${if v.required { "yes" } else { "no" }} | ${v.about} |\n")
+    }
+    t
+}
+
+/// The guide with the config folder filled in.
+pub fn guide_text(dir: str) -> str {
+    GUIDE.replace("{DIR}", dir)
+        .replace("{TERMINAL}", std.text.join(terminal_keys(), ", "))
+        .replace("{VARS}", vars_table())
+}
+
+/// Writes `AGENTS.md` (the guide) into the config folder, unless the user wrote their own file
+/// there. Also makes the folder and `themes/`.
+pub fn write_agent_guide(dir: str) needs { std.sys.Fs } {
+    let path = std.path.join(dir, "AGENTS.md")
+    let text = "$GUIDE_MARKER\n\n${guide_text(dir)}"
+    let _ = try {
+        std.sys.Fs.make_dir_all(std.path.join(dir, "themes"))?
+        let existing = std.sys.Fs.read_text(path) catch { _ => "" }
+        if existing.is_empty() || (existing.starts_with(GUIDE_MARKER) && existing != text) {
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+        }
+    }
+}
+
+/// A theme as the JSON of a theme file, every colour in documented order.
+pub fn theme_json(t: Theme, name: str) -> str {
+    let s = "{\n  \"name\": ${json_str(name)},\n  \"type\": ${json_str(t.kind)},\n  \"colors\": {\n"
+    let lines: Vec<str> = []
+    for v in theme_vars() {
+        let value = lookup(t.colors, v.name) ?? continue
+        lines.push("    ${json_str(v.name)}: ${json_str(value)}")
+    }
+    s.push(std.text.join(lines, ",\n"))
+    s.push("\n  }")
+    if !t.terminal.is_empty() {
+        s.push(",\n  \"terminal\": {\n")
+        let tl: Vec<str> = []
+        for k in terminal_keys() {
+            let value = lookup(t.terminal, k) ?? continue
+            tl.push("    ${json_str(k)}: ${json_str(value)}")
+        }
+        s.push(std.text.join(tl, ",\n"))
+        s.push("\n  }")
+    }
+    s.push("\n}\n")
+    s
+}
+
+priv fn json_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn selected_theme(cfg: UserConfig) -> str {
+    if cfg.settings.theme.is_empty() { "github-dark" } else { cfg.settings.theme.clone() }
+}
+
+priv fn print_errors(errors: [str]) needs { std.sys.Stdio } {
+    for e in errors { out("$e\n") }
+}
+
+/// Runs a customisation subcommand, or returns `.None` when `argv` is not one.
+pub fn customize_command(argv: Vec<str>) -> Option<u8> needs { std.sys.Host } {
+    if argv.is_empty() { return .None }
+    let cmd = argv[0].clone()
+    if cmd != "guide" && cmd != "customize" && cmd != "config" && cmd != "theme" && cmd != "themes" { return .None }
+    let dir = config_dir()
+    if cmd == "guide" || cmd == "customize" {
+        out(guide_text(dir))
+        return .Some(0)
+    }
+    if cmd == "config" {
+        out("config folder: $dir\n")
+        out("  settings.json     ${std.path.join(dir, "settings.json")}\n")
+        out("  themes/           ${std.path.join(dir, "themes")}\n")
+        out("  custom.css        ${std.path.join(dir, "custom.css")}\n")
+        out("  AGENTS.md         ${std.path.join(dir, "AGENTS.md")}  (the guide, for AI agents)\n")
+        out("How to customise: fastcode guide\n")
+        return .Some(0)
+    }
+    let sub = argv.get_cloned(1) ?? "list"
+    let arg = argv.get_cloned(2) ?? ""
+    let page = ui_html()
+    match sub {
+        "list" => {
+            let cfg = load_config(dir, page)
+            let sel = selected_theme(cfg)
+            for t in cfg.themes {
+                let mark = if t.id == sel { "*" } else { " " }
+                let origin = if t.builtin { "built-in" } else { t.path.clone() }
+                out("$mark ${t.id}  ${t.name} (${t.kind}, $origin)\n")
+            }
+            if !cfg.errors.is_empty() {
+                out("\nproblems (fix them; run `fastcode theme check`):\n")
+                print_errors(cfg.errors)
+            }
+            .Some(0)
+        }
+        "vars" => {
+            out(vars_table())
+            .Some(0)
+        }
+        "show" => {
+            let cfg = load_config(dir, page)
+            let id = if arg.is_empty() { selected_theme(cfg) } else { arg.clone() }
+            let i = find_theme(cfg.themes, id) ?? {
+                out("fastcode: no theme \"$id\"; see `fastcode theme list`\n")
+                return .Some(1)
+            }
+            out(theme_json(cfg.themes[i], cfg.themes[i].name))
+            .Some(0)
+        }
+        "set" => {
+            if arg.is_empty() {
+                out("usage: fastcode theme set ID\n")
+                return .Some(2)
+            }
+            let cfg = load_config(dir, page)
+            if find_theme(cfg.themes, arg) is .None {
+                out("fastcode: no usable theme \"$arg\"; see `fastcode theme list`")
+                if !cfg.errors.is_empty() {
+                    out(" and fix these:\n")
+                    print_errors(cfg.errors)
+                } else {
+                    out("\n")
+                }
+                return .Some(1)
+            }
+            let path = std.path.join(dir, "settings.json")
+            let current = std.sys.Fs.read_text(path) catch { _ => "" }
+            let next = settings_with(current, "theme", arg) catch {
+                std.json.Bad { .. } => {
+                    out("fastcode: $path is not valid JSON; fix or delete it first\n")
+                    return .Some(1)
+                }
+            }
+            let wrote = try {
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.write_atomic(path, std.bytes.of_str(next))?
+            }
+            if wrote.is_err() {
+                out("fastcode: cannot write $path\n")
+                return .Some(1)
+            }
+            out("theme set to $arg in $path; open fastcode pages switch within 2 seconds\n")
+            .Some(0)
+        }
+        "new" => {
+            if arg.is_empty() || !valid_id(arg) {
+                out("usage: fastcode theme new ID [--from ID]   (ID: lowercase letters, digits, - or _)\n")
+                return .Some(2)
+            }
+            let cfg = load_config(dir, page)
+            let from = selected_theme(cfg)
+            let i: u64 = 3
+            while i + 1 < argv.len() {
+                if argv[i] == "--from" { from = argv[i + 1].clone() }
+                i += 1
+            }
+            let src = find_theme(cfg.themes, from) ?? {
+                out("fastcode: no theme \"$from\" to copy; see `fastcode theme list`\n")
+                return .Some(1)
+            }
+            let path = std.path.join(std.path.join(dir, "themes"), "$arg.json")
+            if std.sys.Fs.exists(path) ?? false {
+                out("fastcode: $path already exists; edit it, or pick another id\n")
+                return .Some(1)
+            }
+            let wrote = try {
+                std.sys.Fs.make_dir_all(std.path.join(dir, "themes"))?
+                std.sys.Fs.write_atomic(path, std.bytes.of_str(theme_json(cfg.themes[src], arg)))?
+            }
+            if wrote.is_err() {
+                out("fastcode: cannot write $path\n")
+                return .Some(1)
+            }
+            out("wrote $path (a copy of ${cfg.themes[src].id})\n")
+            out("next: edit its name, type, colors and terminal; run `fastcode theme check`; then `fastcode theme set $arg`\n")
+            .Some(0)
+        }
+        "check" => {
+            let cfg = load_config(dir, page)
+            let errors = cfg.errors.clone()
+            let extra: Vec<Theme> = []
+            // Files named on the command line, possibly outside the config folder.
+            for k in 2..argv.len() {
+                let p = argv[k].clone()
+                let text = std.sys.Fs.read_text(p) catch {
+                    _ => {
+                        errors.push("$p: cannot read")
+                        continue
+                    }
+                }
+                let base = std.path.file_name(p) ?? p.clone()
+                let id = if base.ends_with(".json") { base[0..base.len() - 5].clone() } else { base.clone() }
+                extra.push(parse_theme(id, p, text, mut errors))
+            }
+            if !extra.is_empty() {
+                let all = cfg.themes.clone()
+                for t in extra { all.push(t.clone()) }
+                resolve_themes(mut all, mut errors)
+            }
+            if errors.is_empty() {
+                let users: u64 = 0
+                for t in cfg.themes { if !t.builtin { users += 1 } }
+                out("ok: settings.json and $users user theme(s) in $dir are valid; selected theme: ${selected_theme(cfg)}\n")
+                return .Some(0)
+            }
+            print_errors(errors)
+            .Some(1)
+        }
+        _ => {
+            out("fastcode: unknown theme command \"$sub\"\n$CUSTOMIZE_USAGE")
+            .Some(2)
+        }
+    }
+}
