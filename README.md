@@ -3,10 +3,11 @@
 A local file editor written in [Blood](https://github.com/anomalyco/blood), styled after [px0](https://github.com/px0-ai/px0).
 Run `fastcode .` and a browser tab opens on the folder.
 
-fastcode itself uses about 5–15 MB of memory; almost everything else is the Python language
-server, and that grows with the project. With ty, fastcode plus its language server used 75 MB
-on a 178-file Python project, against 496 MB with basedpyright. See [Memory](#memory) for how
-this was measured.
+fastcode itself uses about 5–15 MB of memory; almost everything else is the language server,
+and that grows with the project. With ty, fastcode plus its language server used 75 MB on a
+178-file Python project, against 496 MB with basedpyright; with TypeScript 7's native server,
+151 MB on a 268-file TypeScript project, against 532–551 MB with the tsserver-based servers.
+See [Memory](#memory) for how this was measured.
 
 - **Markdown** is edited rendered, like a document. Blocks you don't touch are written back
   byte for byte; only edited blocks are turned back into Markdown.
@@ -29,6 +30,12 @@ this was measured.
   - Python environments found the way VS Code finds them: `$VIRTUAL_ENV`, `.venv`/`venv`,
     Poetry, Pipenv, pyenv, conda, uv, system Python. The status bar shows the interpreter;
     click it to switch.
+- **TypeScript and JavaScript** (`.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs`) get
+  the same features through TypeScript 7's native language server (`tsc --lsp`, from
+  `npm install -g typescript`; tsgo, vtsls or typescript-language-server as fallbacks), with
+  formatting and organize imports from the server. It was the fastest and lightest of the four
+  measured. **Setup, usage and the numbers: [docs/typescript.md](docs/typescript.md).** Each
+  language's server starts when its first file opens, so a project with both runs both.
 - **Search in files** (Ctrl+Shift+F) across the project.
 - **Git**: the tree marks changed files (`M`, `A`, `D`, `U`), the gutter marks changed lines,
   and **Diff** (Ctrl+D) shows the file against `HEAD`, side by side or unified (Blood's `git` package).
@@ -112,7 +119,7 @@ sets. The full reference, with every colour, is [docs/customize.md](docs/customi
 | Alt+← / Alt+→ | Back / forward after a jump when the cursor is in code and there is jump history; otherwise previous / next tab |
 | `[` `]` | Previous / next hunk in a diff |
 | Ctrl+Shift+R | PR view on/off |
-| F12 / Ctrl+click, Shift+F12 | Go to definition, find references (Python) |
+| F12 / Ctrl+click, Shift+F12 | Go to definition, find references (Python, TypeScript, JavaScript) |
 | Ctrl+Shift+O, Ctrl+P then `#` | Symbol in file, symbol in project (Ctrl+T too, where the browser allows it) |
 | F2, Ctrl+., Ctrl+Space | Rename, quick fix, autocomplete |
 | Shift+Alt+F, Shift+Alt+O | Format, organize imports |
@@ -136,7 +143,7 @@ sets. The full reference, with every colour, is [docs/customize.md](docs/customi
 | `pr.blood` | Branch list, merge base, and branch-against-base diffs for the PR view |
 | `term.blood` | The terminal server: one epoll loop on its own thread, WebSocket ↔ pty, flow control |
 | `web/src/term.js` | The terminal UI (xterm.js), bundled to `ui/term.bundle.js` and loaded on first use |
-| `lsp.blood` | Starts the Python language server (ty, basedpyright or pyright) under a pty and relays its messages |
+| `lsp.blood` | Starts one language server per language under a pty and relays its messages: Python (ty, basedpyright, pyright) and TypeScript/JavaScript (tsc 7, tsgo, vtsls, typescript-language-server) |
 | `pyenv.blood` | Finds Python environments; runs ruff or black |
 | `web/src/editor.js` | The code editor (CodeMirror 6 + its LSP client), bundled to `ui/editor.bundle.js` |
 | `ui/index.html` | The whole browser UI |
@@ -172,6 +179,17 @@ each:
 | Pyrefly 1.5.3 | 237 | 238 |
 | basedpyright 1.40.3 | 355 | 494 |
 
+fastcode and its TypeScript server, the `src` folder of an open-source TypeScript web framework
+(268 files, 87,000 lines, no `node_modules`), 2 files open, after the same requests. Server-only
+numbers and timings are in [docs/typescript.md](docs/typescript.md#2-why-typescript-7-the-numbers).
+
+| Language server | fastcode + server |
+|---|---|
+| tsc 7.1.2 `--lsp` (default) | 151 |
+| tsgo 7.0.0-dev | 200 |
+| typescript-language-server 6.1.0 | 532 |
+| vtsls 0.3.0 | 551 |
+
 ## Build and test
 
 ```
@@ -181,6 +199,8 @@ blood test            # Blood unit tests
 tests/e2e/run.sh      # browser tests (Node + headless Chromium)
 tests/e2e/lsp-run.sh [ty|basedpyright-langserver|pyright-langserver]
                       # Python language feature tests (also needs uv, the server, ruff)
+tests/e2e/tslsp-run.sh [tsc|tsgo|vtsls|typescript-language-server]
+                      # TypeScript/JavaScript language feature tests (needs the server)
 tests/e2e/term-run.sh # terminal tests: vim, less, top, tmux, python, claude, pi when installed
 tests/e2e/customize-run.sh  # user themes, settings and live reload from a temporary config folder
 (cd web && npm install)   # only to change the editor bundle
@@ -188,6 +208,8 @@ tests/e2e/customize-run.sh  # user themes, settings and live reload from a tempo
 
 Python features need a language server (`uv tool install ty`, or basedpyright / pyright);
 formatting needs `ruff` or `black`, and organize imports with ty needs `ruff`. See [docs/python.md](docs/python.md).
+TypeScript and JavaScript features need `npm install -g typescript` (version 7 or later) or
+another server from [docs/typescript.md](docs/typescript.md).
 
 The server listens on 127.0.0.1 only, every API call needs the random token printed in the
 URL, and paths can't leave the folder you opened. The terminal's WebSocket port is also

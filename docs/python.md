@@ -97,7 +97,8 @@ Open a `.py` file. The status bar (bottom right) shows three things for Python f
 - **`● ty`**: the server is running (green). Click for the language server menu.
 - **`Python 3.12.3 (.venv)`**: the selected interpreter. Click to choose another.
 
-The first time, the server needs a few seconds to analyse the project; errors and
+The server starts when you open the first Python file (TypeScript and JavaScript files get their
+own server, see [typescript.md](typescript.md)). The first time, it needs a few seconds to analyse the project; errors and
 go-to-definition start working once the dot turns green.
 
 ### Reading code (works in Source view)
