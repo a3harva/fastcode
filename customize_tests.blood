@@ -1,0 +1,203 @@
+namespace fastcode
+
+priv const GRUVBOX: str = """
+    {
+      "name": "Gruvbox Dark",
+      "type": "dark",
+      "colors": {
+        "bg": "#282828", "bg2": "#1d2021", "bg3": "#32302f", "bg4": "#3c3836",
+        "fg": "#ebdbb2", "dim": "#bdae93", "faint": "#7c6f64", "line": "#3c3836",
+        "accent": "#458588", "accent-fg": "#83a598", "sel": "rgba(131, 165, 152, 0.25)",
+        "mark": "rgba(250, 189, 47, 0.3)", "mark-active": "#fabd2f", "cur": "#32302f",
+        "err": "#fb4934", "k": "#fb4934", "s": "#b8bb26", "c": "#928374", "m": "#d3869b",
+        "nf": "#fabd2f", "nc": "var(--nf)"
+      },
+      "terminal": { "red": "#cc241d", "brightRed": "#fb4934" }
+    }
+    """
+
+priv const PAGE: str = """
+    <style>
+    :root {
+      --lh: 21px;
+      --on-accent: #fff; --kt: var(--k);
+    }
+    :root[data-theme="github-dark"] {
+      color-scheme: dark;
+      --theme-name: "GitHub Dark";
+      --bg: #0d1117; --bg2: #010409; --bg3: #161b22; --bg4: #21262d;
+      --fg: #e6edf3; --dim: #8b949e; --faint: #6e7681;
+      --line: #30363d; --accent: #1f6feb; --accent-fg: #58a6ff;
+      --sel: rgba(56, 139, 253, 0.25); --mark: rgba(187, 128, 9, 0.4); --mark-active: #d29922; --cur: #161b22;
+      --k: #ff7b72; --s: #a5d6ff; --c: #8b949e; --m: #79c0ff; --nf: #d2a8ff; --err: #f85149;
+    }
+    :root[data-theme="light"] {
+      --theme-name: "Paper";
+      color-scheme: light;
+      --bg: #ffffff;
+    }
+    </style>
+    """
+
+test "the config folder follows FASTCODE_CONFIG_DIR, then XDG, then HOME" {
+    assert resolve_config_dir(.Some("/c"), .Some("/x"), .Some("/h")) == "/c"
+    assert resolve_config_dir(.None, .Some("/x"), .Some("/h")) == "/x/fastcode"
+    assert resolve_config_dir(.None, .None, .Some("/h")) == "/h/.config/fastcode"
+}
+
+test "colours: hex, functions and var() of theme colours pass; the rest is explained" {
+    assert color_problem("#282828", true) is .None
+    assert color_problem("#fff", true) is .None
+    assert color_problem("rgba(1, 2, 3, 0.5)", true) is .None
+    assert color_problem("var(--bg)", true) is .None
+    assert color_problem("transparent", true) is .None
+    assert color_problem("#12", true) is .Some(_)
+    assert color_problem("#zzzzzz", true) is .Some(_)
+    assert color_problem("gren", true) is .Some(_)
+    assert color_problem("var(--nope)", true) is .Some(_)
+    assert color_problem("var(--bg)", false) is .Some(_)
+    assert color_problem("red; } body { display: none", true) is .Some(_)
+    assert color_problem("rgb(1,2,3)</style><script>", true) is .Some(_)
+}
+
+test "theme ids are lowercase words" {
+    assert valid_id("gruvbox-dark")
+    assert valid_id("my_theme2")
+    assert !valid_id("Gruvbox")
+    assert !valid_id("../x")
+    assert !valid_id("")
+}
+
+test "built-in themes are read from the page, with :root defaults" {
+    let themes = builtin_themes(PAGE)
+    assert themes.len() == 2
+    assert themes[0].id == "github-dark" && themes[0].name == "GitHub Dark" && themes[0].kind == "dark"
+    assert themes[0].builtin
+    assert lookup(themes[0].colors, "bg") == .Some("#0d1117")
+    assert lookup(themes[0].colors, "on-accent") == .Some("#fff")
+    assert lookup(themes[0].colors, "kt") == .Some("var(--k)")
+    assert lookup(themes[0].colors, "lh") is .None
+    assert themes[1].id == "light" && themes[1].name == "Paper" && themes[1].kind == "light"
+}
+
+test "a complete user theme parses cleanly and becomes a CSS block" {
+    let errors: Vec<str> = []
+    let t = parse_theme("gruvbox-dark", "themes/gruvbox-dark.json", GRUVBOX, mut errors)
+    let all: Vec<Theme> = builtin_themes(PAGE)
+    all.push(t)
+    resolve_themes(mut all, mut errors)
+    assert errors.is_empty()
+    let g = all[2].clone()
+    assert g.name == "Gruvbox Dark"
+    assert lookup(g.terminal, "red") == .Some("#cc241d")
+    let css = theme_css(g)
+    assert css.starts_with(":root[data-theme=\"gruvbox-dark\"] {\n  color-scheme: dark;\n")
+    assert css.contains("  --bg: #282828;\n")
+    assert css.contains("  --nc: var(--nf);\n")
+}
+
+test "problems are listed one per line with the file and key" {
+    let errors: Vec<str> = []
+    let text = "{\"name\": \"X\", \"type\": \"dim\", \"colors\": {\"bg\": \"#12\", \"sidebar\": \"#000\"}, \"colours\": {}}"
+    let t = parse_theme("x", "themes/x.json", text, mut errors)
+    let all: Vec<Theme> = [t]
+    resolve_themes(mut all, mut errors)
+    let joined = std.text.join(errors, "\n")
+    assert joined.contains("themes/x.json: type: must be \"dark\" or \"light\"")
+    assert joined.contains("themes/x.json: colors.bg: hex colours have 3, 4, 6 or 8 digits")
+    assert joined.contains("themes/x.json: colors.sidebar: unknown colour name")
+    assert joined.contains("themes/x.json: unknown key \"colours\"")
+    assert joined.contains("themes/x.json: colors: missing bg, bg2,")
+}
+
+test "broken JSON says where" {
+    let errors: Vec<str> = []
+    let _ = parse_theme("x", "themes/x.json", "{\"name\": \"X\",, }", mut errors)
+    assert errors.len() == 1
+    assert errors[0].starts_with("themes/x.json: invalid JSON:")
+}
+
+test "extends starts from another theme and only overrides what is listed" {
+    let errors: Vec<str> = []
+    let t = parse_theme("darker", "themes/darker.json", "{\"extends\": \"github-dark\", \"colors\": {\"bg2\": \"#000000\"}}", mut errors)
+    let all: Vec<Theme> = builtin_themes(PAGE)
+    all.push(t)
+    resolve_themes(mut all, mut errors)
+    assert errors.is_empty()
+    assert lookup(all[2].colors, "bg2") == .Some("#000000")
+    assert lookup(all[2].colors, "bg") == .Some("#0d1117")
+}
+
+test "extends of a missing theme or a cycle is an error" {
+    let errors: Vec<str> = []
+    let a = parse_theme("a", "themes/a.json", "{\"extends\": \"b\"}", mut errors)
+    let b = parse_theme("b", "themes/b.json", "{\"extends\": \"a\"}", mut errors)
+    let c = parse_theme("c", "themes/c.json", "{\"extends\": \"nope\"}", mut errors)
+    let all: Vec<Theme> = [a, b, c]
+    resolve_themes(mut all, mut errors)
+    let joined = std.text.join(errors, "\n")
+    assert joined.contains("themes/a.json: extends: cycle")
+    assert joined.contains("themes/c.json: extends: no theme \"nope\"")
+}
+
+test "settings: theme and fonts, with unknown keys reported" {
+    let errors: Vec<str> = []
+    let s = parse_settings("settings.json", "{\"theme\": \"gruvbox-dark\", \"fontSize\": 15, \"fontFamily\": \"\\\"Fira Code\\\", monospace\", \"colour\": 1}", mut errors)
+    assert s.theme == "gruvbox-dark"
+    assert s.font_size == 15
+    assert s.font_family == "\"Fira Code\", monospace"
+    assert errors.len() == 1 && errors[0].contains("unknown setting \"colour\"")
+    let css = settings_css(s)
+    assert css.contains("--fs: 15px;") && css.contains("--mono: \"Fira Code\", monospace;")
+}
+
+test "settings refuse values that would break out of CSS" {
+    let errors: Vec<str> = []
+    let s = parse_settings("settings.json", "{\"fontFamily\": \"x; } body { display: none\", \"fontSize\": 400}", mut errors)
+    assert s.font_family.is_empty() && s.font_size == 0
+    assert errors.len() == 2
+}
+
+test "settings_with changes one key and keeps the others" {
+    let out = settings_with("{\"fontSize\": 15, \"theme\": \"light\"}", "theme", "gruvbox-dark") ?? ""
+    assert out == "{\n  \"fontSize\": 15,\n  \"theme\": \"gruvbox-dark\"\n}\n"
+    let fresh = settings_with("", "theme", "dark") ?? ""
+    assert fresh == "{\n  \"theme\": \"dark\"\n}\n"
+}
+
+test "the head snippet cannot be closed early by a value" {
+    let cfg = UserConfig { version: "v", dir: "/c", css: "", settings: Settings { theme: "</script><b>" }, themes: [], errors: [] }
+    let head = config_head(cfg)
+    assert !head.contains("</script><b>")
+    assert head.contains("<\\/script><b>")
+}
+
+test "load_config reads a folder, reports problems and changes version on edits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fastcode-config") catch { _ => { assert false; return } }
+        let dir = tmp.path()
+        let themes = std.path.join(dir, "themes")
+        let ok = try {
+            std.sys.Fs.make_dir_all(themes)?
+            std.sys.write_text(std.path.join(themes, "gruvbox-dark.json"), GRUVBOX)?
+            std.sys.write_text(std.path.join(themes, "broken.json"), "{\"colors\": {\"bg\": \"#1\"}}")?
+            std.sys.write_text(std.path.join(dir, "settings.json"), "{\"theme\": \"gruvbox-dark\"}")?
+            std.sys.write_text(std.path.join(dir, "custom.css"), "#side { border-right: 0; }")?
+        }
+        assert ok.is_ok()
+        let cfg = load_config(dir, PAGE)
+        assert cfg.settings.theme == "gruvbox-dark"
+        assert cfg.css.contains(":root[data-theme=\"gruvbox-dark\"]")
+        assert !cfg.css.contains("data-theme=\"broken\"")
+        assert cfg.css.ends_with("#side { border-right: 0; }\n")
+        assert cfg.themes.len() == 3
+        let joined = std.text.join(cfg.errors, "\n")
+        assert joined.contains("themes/broken.json: colors.bg:")
+        let v1 = cfg.version.clone()
+        let _ = try std.sys.write_text(std.path.join(dir, "settings.json"), "{\"theme\": \"light\"}")
+        let cfg2 = load_config(dir, PAGE)
+        assert cfg2.version != v1
+        assert cfg2.settings.theme == "light"
+        let _ = try tmp.close()
+    }
+}

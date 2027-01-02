@@ -1,0 +1,645 @@
+namespace fastcode
+
+// User customisation: a config folder outside the binary that fastcode reads on every page load
+// and polls while the page is open, so edits there show up live without a rebuild.
+//
+//     $FASTCODE_CONFIG_DIR, else $XDG_CONFIG_HOME/fastcode, else ~/.config/fastcode
+//         settings.json      {"theme": "gruvbox-dark", "fontFamily": "...", "fontSize": 14}
+//         themes/<id>.json   user themes (see `theme_vars` for the colours a theme sets)
+//         custom.css         extra CSS, applied last
+//         AGENTS.md          the guide for AI agents, rewritten by fastcode on start
+//
+// New kinds of customisation (keybindings, ...) get a new key in settings.json or a new file
+// here, are parsed in this file, and are described in `vars_table`/the guide.
+
+/// A colour a theme sets: a CSS custom property `--<name>` on the page.
+pub struct VarSpec {
+    name: str
+    required: bool
+    about: str
+}
+
+/// Every colour a theme can set, in the order they are documented and written out.
+pub fn theme_vars() -> Vec<VarSpec> {
+    [
+        VarSpec { name: "bg", required: true, about: "main background: code and document views, the active tab" },
+        VarSpec { name: "bg2", required: true, about: "sidebar (file tree), tab strip, toolbars, status bar, menus" },
+        VarSpec { name: "bg3", required: true, about: "hover background, inputs, toggles, tooltips, the terminal tab bar" },
+        VarSpec { name: "bg4", required: true, about: "scrollbar thumb, pressed buttons, matching bracket" },
+        VarSpec { name: "fg", required: true, about: "main text and the text cursor" },
+        VarSpec { name: "dim", required: true, about: "secondary text: panel headings, inactive tabs" },
+        VarSpec { name: "faint", required: true, about: "least important text: line numbers, icons, hints" },
+        VarSpec { name: "line", required: true, about: "borders and dividers" },
+        VarSpec { name: "accent", required: true, about: "accent fills: primary buttons, focus ring, unsaved dot, changed-line gutter" },
+        VarSpec { name: "accent-fg", required: true, about: "accent text: active items, Markdown headings, the terminal cursor" },
+        VarSpec { name: "on-accent", required: false, about: "text drawn on an accent fill (default #fff)" },
+        VarSpec { name: "sel", required: true, about: "selected text, selected tree row and list item" },
+        VarSpec { name: "mark", required: true, about: "find-in-file matches" },
+        VarSpec { name: "mark-active", required: true, about: "current find match, warnings, the 'edited' dot" },
+        VarSpec { name: "on-mark-active", required: false, about: "text on the current find match (default: bg)" },
+        VarSpec { name: "cur", required: true, about: "current-line highlight, striped CSV rows" },
+        VarSpec { name: "shadow", required: false, about: "box-shadow of popups, e.g. 0 4px 16px rgba(0, 0, 0, 0.6)" },
+        VarSpec { name: "err", required: true, about: "errors: squiggles, Problems counts" },
+        VarSpec { name: "k", required: true, about: "syntax: keywords, true/false/null" },
+        VarSpec { name: "kt", required: false, about: "syntax: type keywords (default: k)" },
+        VarSpec { name: "s", required: true, about: "syntax: strings, links" },
+        VarSpec { name: "c", required: true, about: "syntax: comments" },
+        VarSpec { name: "cp", required: false, about: "syntax: preprocessor comments (default: k)" },
+        VarSpec { name: "m", required: true, about: "syntax: numbers, escapes" },
+        VarSpec { name: "nf", required: true, about: "syntax: function names" },
+        VarSpec { name: "nc", required: false, about: "syntax: types, classes, namespaces (default: nf)" },
+        VarSpec { name: "nb", required: false, about: "syntax: builtins, self (default: nf)" },
+        VarSpec { name: "nv", required: false, about: "syntax: variable definitions, parameters (default: fg)" },
+        VarSpec { name: "no", required: false, about: "syntax: constants (default: m)" },
+        VarSpec { name: "na", required: false, about: "syntax: properties, attributes (default: nf)" },
+        VarSpec { name: "nt", required: false, about: "syntax: HTML/XML tags (default: k)" },
+        VarSpec { name: "nd", required: false, about: "syntax: decorators, annotations (default: k)" },
+        VarSpec { name: "np", required: false, about: "syntax: parameter names (default: fg)" },
+        VarSpec { name: "o", required: false, about: "syntax: operators (default: fg)" },
+        VarSpec { name: "p", required: false, about: "syntax: punctuation and brackets (default: dim)" },
+        VarSpec { name: "gi", required: false, about: "diff: added lines and git 'A' marks (default: s)" },
+        VarSpec { name: "gd", required: false, about: "diff: deleted lines and git 'D' marks (default: err)" },
+        VarSpec { name: "gi-bg", required: false, about: "diff: added-line background (default: transparent)" },
+        VarSpec { name: "gd-bg", required: false, about: "diff: deleted-line background (default: transparent)" },
+    ]
+}
+
+/// The xterm.js colours a theme may set under `"terminal"`; anything left out uses fastcode's
+/// default ANSI palette for the theme's `type` (dark or light).
+pub fn terminal_keys() -> Vec<str> {
+    [
+        "background", "foreground", "cursor", "cursorAccent", "selectionBackground",
+        "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+        "brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite",
+    ]
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Pair {
+    key: str
+    value: str
+}
+
+/// A theme after parsing: built in (from the page's CSS) or a user's `themes/<id>.json`.
+@derive(std.Json)
+pub struct Theme {
+    id: str
+    name: str
+    /// `dark` or `light`: the browser's color-scheme and the default terminal palette.
+    kind: str
+    builtin: bool
+    /// The file it came from (empty for built-in themes).
+    path: str
+    /// The theme it starts from (`"extends"`), before `colors` override it.
+    extends: str
+    colors: Vec<Pair>
+    terminal: Vec<Pair>
+}
+
+/// `settings.json`.
+@derive(std.Json)
+pub struct Settings {
+    theme: str = ""
+    font_family: str = ""
+    font_size: u64 = 0
+}
+
+/// Everything the page needs from the config folder.
+@derive(std.Json)
+pub struct UserConfig {
+    /// Changes whenever any file in the folder changes; the page polls it.
+    version: str
+    dir: str
+    /// CSS for user themes, font settings and custom.css, in that order.
+    css: str
+    settings: Settings
+    themes: Vec<Theme>
+    /// One line per problem, e.g. `themes/x.json: colors.bg: not a colour: "#12"`.
+    errors: Vec<str>
+}
+
+priv fn lookup(pairs: [Pair], key: str) -> Option<str> {
+    for p in pairs {
+        if p.key == key { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
+priv fn set_pair(mut pairs: Vec<Pair>, key: str, value: str) {
+    let i: u64 = 0
+    while i < pairs.len() {
+        if pairs[i].key == key {
+            pairs[i].value = value.clone()
+            return
+        }
+        i += 1
+    }
+    pairs.push(Pair { key: key.clone(), value: value.clone() })
+}
+
+priv fn is_theme_var(name: str) -> bool {
+    for v in theme_vars() {
+        if v.name == name { return true }
+    }
+    false
+}
+
+priv fn is_terminal_key(name: str) -> bool {
+    for k in terminal_keys() {
+        if k == name { return true }
+    }
+    false
+}
+
+/// Where the config folder is: `$FASTCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/fastcode`, else
+/// `$HOME/.config/fastcode`.
+pub fn resolve_config_dir(move override: Option<str>, move xdg: Option<str>, move home: Option<str>) -> str {
+    if override is .Some(d) { return d.clone() }
+    if xdg is .Some(x) { return std.path.join(x, "fastcode") }
+    if home is .Some(h) { return std.path.join(h, ".config/fastcode") }
+    ".config/fastcode"
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    resolve_config_dir(std.sys.Env.var_non_empty("FASTCODE_CONFIG_DIR"), std.sys.Env.var_non_empty("XDG_CONFIG_HOME"), std.sys.Env.var_non_empty("HOME"))
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Theme ids and file names: lowercase letters, digits, `-` and `_`.
+pub fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Characters that could end a CSS declaration or the page's `<style>` element.
+priv fn has_css_breakout(v: str) -> bool {
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if b == ';' || b == '{' || b == '}' || b == '<' || b == '>' || b == '\\' || b == '"' || b == '\'' || b == '\n' || b == '\r' || b == '@' {
+            return true
+        }
+    }
+    false
+}
+
+/// Only what CSS colour functions contain: letters, digits, spaces and `.,%/+-#()`.
+priv fn function_chars_ok(v: str) -> bool {
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == ' ' || b == '.' || b == ',' || b == '%' || b == '/' || b == '+' || b == '-' || b == '#' || b == '(' || b == ')'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Why `v` is not a colour a theme may use, or `.None` if it is one. `allow_var` permits
+/// `var(--name)` of another theme colour (not understood by the terminal).
+pub fn color_problem(v: str, allow_var: bool) -> Option<str> {
+    let s = v.trim()
+    if s.is_empty() { return .Some("empty value") }
+    if s.starts_with("#") {
+        let n = s.len() - 1
+        if n != 3 && n != 4 && n != 6 && n != 8 { return .Some("hex colours have 3, 4, 6 or 8 digits: \"$s\"") }
+        for i in 1..s.len() {
+            if !is_hex_digit(s.byte(i)) { return .Some("not a hex colour: \"$s\"") }
+        }
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(s)
+    if lower == "transparent" || lower == "white" || lower == "black" || lower == "currentcolor" { return .None }
+    if lower.starts_with("var(") {
+        if !allow_var { return .Some("var(...) is not allowed here; use a hex or rgb() colour") }
+        if !lower.ends_with(")") || !lower.starts_with("var(--") { return .Some("write references as var(--name): \"$s\"") }
+        let inner: view str = lower[6..lower.len() - 1]
+        if !is_theme_var(inner.to_owned()) { return .Some("var(--$inner) is not a theme colour") }
+        return .None
+    }
+    let fns = ["rgb(", "rgba(", "hsl(", "hsla(", "oklch(", "oklab(", "lab(", "lch(", "hwb(", "color-mix("]
+    for f in fns {
+        if lower.starts_with(f) {
+            if !lower.ends_with(")") { return .Some("missing closing parenthesis: \"$s\"") }
+            if !function_chars_ok(s) { return .Some("unexpected character in \"$s\"") }
+            if lower.contains("var(") && !allow_var { return .Some("var(...) is not allowed here; use a hex or rgb() colour") }
+            return .None
+        }
+    }
+    .Some("not a colour: \"$s\" (use #rrggbb, rgb(), rgba(), hsl() or var(--name))")
+}
+
+/// Why `v` is not a usable `box-shadow`, if it is not.
+priv fn shadow_problem(v: str) -> Option<str> {
+    let s = v.trim()
+    if s.is_empty() { return .Some("empty value") }
+    if has_css_breakout(s) || !function_chars_ok(s) { return .Some("unexpected character in \"$s\"") }
+    .None
+}
+
+priv fn bad_json(path: str, b: std.json.Bad, src: str) -> str {
+    "$path: invalid JSON: ${b.format_in(std.bytes.of_str(src))}"
+}
+
+/// Reads a flat JSON object of string values (`colors`, `terminal`) into pairs, reporting
+/// unknown keys and bad values into `errors`.
+priv fn read_color_object(c: std.json.Cursor, path: str, section: str, terminal: bool, mut out: Vec<Pair>, mut errors: Vec<str>) fails { std.json.Bad } {
+    if c.kind()? != .Object {
+        errors.push("$path: \"$section\" must be an object")
+        return
+    }
+    let it = c
+    while it.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if f.value.kind()? != .Str {
+            errors.push("$path: $section.$key: must be a string such as \"#282828\"")
+            continue
+        }
+        let value = f.value.as_str()?.trim()
+        if terminal {
+            if !is_terminal_key(key) {
+                errors.push("$path: terminal.$key: unknown terminal colour (known: ${std.text.join(terminal_keys(), ", ")})")
+                continue
+            }
+            if color_problem(value, false) is .Some(p) {
+                errors.push("$path: terminal.$key: $p")
+                continue
+            }
+        } else {
+            if !is_theme_var(key) {
+                errors.push("$path: colors.$key: unknown colour name (run `fastcode theme vars` for the list)")
+                continue
+            }
+            let problem = if key == "shadow" { shadow_problem(value) } else { color_problem(value, true) }
+            if problem is .Some(p) {
+                errors.push("$path: colors.$key: $p")
+                continue
+            }
+        }
+        set_pair(mut out, key, value)
+    }
+}
+
+/// Parses a user theme file. Problems go to `errors`; the theme is still returned so that
+/// `extends` and later checks can run.
+pub fn parse_theme(id: str, path: str, text: str, mut errors: Vec<str>) -> Theme {
+    let t = Theme { id: id.clone(), name: id.clone(), kind: "dark", builtin: false, path: path.clone(), extends: "", colors: [], terminal: [] }
+    if !valid_id(id) {
+        errors.push("$path: the file name must be <id>.json with an id of lowercase letters, digits, - or _")
+    }
+    let r = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        if c.kind()? != .Object {
+            errors.push("$path: a theme is a JSON object: {\"name\": ..., \"type\": \"dark\", \"colors\": {...}}")
+            return t
+        }
+        let it = c
+        while it.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            match key {
+                "name" => {
+                    if f.value.kind()? != .Str { errors.push("$path: name: must be a string") } else { t.name = f.value.as_str()? }
+                }
+                "type" => {
+                    let k = if f.value.kind()? == .Str { f.value.as_str()? } else { "" }
+                    if k == "dark" || k == "light" { t.kind = k } else { errors.push("$path: type: must be \"dark\" or \"light\"") }
+                }
+                "extends" => {
+                    if f.value.kind()? != .Str { errors.push("$path: extends: must be a theme id string") } else { t.extends = f.value.as_str()? }
+                }
+                "colors" => read_color_object(f.value, path, "colors", false, mut t.colors, mut errors)?
+                "terminal" => read_color_object(f.value, path, "terminal", true, mut t.terminal, mut errors)?
+                "$$schema" | "description" | "author" => {}
+                _ => errors.push("$path: unknown key \"$key\" (known: name, type, extends, colors, terminal)")
+            }
+        }
+    }
+    if r is .Err(b) { errors.push(bad_json(path, b, text)) }
+    t
+}
+
+/// The built-in themes, read from the page's own CSS (`:root[data-theme="id"] { ... }`), with
+/// the defaults from the plain `:root { ... }` block filled in.
+pub fn builtin_themes(page: str) -> Vec<Theme> {
+    let defaults: Vec<Pair> = []
+    let out: Vec<Theme> = []
+    let root_at = page.find(":root {") ?? return out
+    let root_end = page.find_from("}", root_at) ?? return out
+    let root_body: view str = page[root_at + 7..root_end]
+    for p in css_decls(root_body.to_owned()) {
+        if is_theme_var(p.key) { defaults.push(p.clone()) }
+    }
+    let marker = ":root[data-theme=\""
+    let at: u64 = 0
+    while (try page.find_from(marker, at)).ok() is .Some(start) {
+        let id_at = start + marker.len()
+        let id_end = page.find_from("\"", id_at) ?? break
+        let open = page.find_from("{", id_end) ?? break
+        let close = page.find_from("}", open) ?? break
+        at = close
+        let id: view str = page[id_at..id_end]
+        let body: view str = page[open + 1..close]
+        let t = Theme { id: id.to_owned(), name: id.to_owned(), kind: "dark", builtin: true, path: "", extends: "", colors: defaults.clone(), terminal: [] }
+        for p in css_decls(body.to_owned()) {
+            if p.key == "--theme-name" {
+                t.name = p.value.replace("\"", "")
+            } else if p.key == "color-scheme" {
+                t.kind = p.value.clone()
+            } else if is_theme_var(p.key) {
+                set_pair(mut t.colors, p.key, p.value)
+            }
+        }
+        out.push(t)
+    }
+    out
+}
+
+/// `name: value;` declarations of a CSS block; custom properties lose their `--` unless they
+/// are not theme colours (so `--theme-name` stays as is).
+priv fn css_decls(body: str) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for part in body.split(";") {
+        let decl = part.trim()
+        let colon = decl.find(":") ?? continue
+        let name = decl[0..colon].trim()
+        let value = decl[colon + 1..].trim()
+        if name.starts_with("--") {
+            let short: view str = name[2..]
+            if is_theme_var(short.to_owned()) { out.push(Pair { key: short.to_owned(), value }) } else { out.push(Pair { key: name, value }) }
+        } else {
+            out.push(Pair { key: name, value })
+        }
+    }
+    out
+}
+
+priv fn find_theme(themes: [Theme], id: str) -> Option<u64> {
+    // Later entries win, so a user theme with a built-in's id replaces it.
+    let found: Option<u64> = .None
+    for i in 0..themes.len() {
+        if themes[i].id == id { found = .Some(i) }
+    }
+    found
+}
+
+/// Fills each user theme's colours from the theme it `extends` (built in or user, any depth),
+/// then reports required colours that are still missing.
+pub fn resolve_themes(mut themes: Vec<Theme>, mut errors: Vec<str>) {
+    for i in 0..themes.len() {
+        if themes[i].builtin { continue }
+        let colors: Vec<Pair> = []
+        let terminal: Vec<Pair> = []
+        let kind_from_parent = ""
+        // Walk up the chain, nearest ancestor last applied first.
+        let chain: Vec<u64> = [i]
+        let cur = i
+        let broken = false
+        while !themes[cur].extends.is_empty() {
+            let parent_id = themes[cur].extends.clone()
+            let p = find_theme(themes, parent_id) ?? {
+                errors.push("${themes[i].path}: extends: no theme \"$parent_id\" (see `fastcode theme list`)")
+                broken = true
+                break
+            }
+            if chain.contains(p) || p == cur {
+                errors.push("${themes[i].path}: extends: cycle through \"$parent_id\"")
+                broken = true
+                break
+            }
+            chain.push(p)
+            cur = p
+            if chain.len() > 16 { break }
+        }
+        let j = chain.len()
+        while j > 0 {
+            j -= 1
+            let t = themes[chain[j]].clone()
+            for p in t.colors { set_pair(mut colors, p.key, p.value) }
+            for p in t.terminal { set_pair(mut terminal, p.key, p.value) }
+            if j > 0 && kind_from_parent.is_empty() { kind_from_parent = t.kind.clone() }
+        }
+        themes[i].colors = colors
+        themes[i].terminal = terminal
+        let _ = kind_from_parent
+        if broken { continue }
+        let missing: Vec<str> = []
+        for v in theme_vars() {
+            if v.required && lookup(themes[i].colors, v.name) is .None { missing.push(v.name.clone()) }
+        }
+        if !missing.is_empty() {
+            errors.push("${themes[i].path}: colors: missing ${std.text.join(missing, ", ")} (or add \"extends\": \"<theme id>\" to start from another theme)")
+        }
+    }
+}
+
+/// The CSS block for one user theme.
+pub fn theme_css(t: Theme) -> str {
+    let out = ":root[data-theme=\"${t.id}\"] {\n  color-scheme: ${t.kind};\n"
+    for p in t.colors {
+        out.push("  --${p.key}: ${p.value};\n")
+    }
+    out.push("}\n")
+    out
+}
+
+/// Parses `settings.json`. Unknown keys are reported, not fatal.
+pub fn parse_settings(path: str, text: str, mut errors: Vec<str>) -> Settings {
+    let s = Settings {}
+    let r = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        if c.kind()? != .Object {
+            errors.push("$path: settings are a JSON object such as {\"theme\": \"github-dark\"}")
+            return s
+        }
+        let it = c
+        while it.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            match key {
+                "theme" => {
+                    if f.value.kind()? == .Str { s.theme = f.value.as_str()? } else { errors.push("$path: theme: must be a theme id string") }
+                }
+                "fontFamily" => {
+                    let v = if f.value.kind()? == .Str { f.value.as_str()? } else { "" }
+                    if v.is_empty() || has_css_breakout(v.replace("\"", "").replace("'", "")) {
+                        errors.push("$path: fontFamily: must be a CSS font list such as \"Fira Code\", monospace")
+                    } else {
+                        s.font_family = v
+                    }
+                }
+                "fontSize" => {
+                    let n = if f.value.kind()? == .Number { f.value.as_u64() ?? 0 } else { 0 }
+                    if n < 8 || n > 40 { errors.push("$path: fontSize: must be a whole number of pixels from 8 to 40") } else { s.font_size = n }
+                }
+                "$$schema" => {}
+                _ => errors.push("$path: unknown setting \"$key\" (known: theme, fontFamily, fontSize)")
+            }
+        }
+    }
+    if r is .Err(b) { errors.push(bad_json(path, b, text)) }
+    s
+}
+
+/// CSS for the font settings.
+priv fn settings_css(s: Settings) -> str {
+    let out = ""
+    if s.font_family.is_empty() && s.font_size == 0 { return out }
+    out.push(":root {\n")
+    if !s.font_family.is_empty() { out.push("  --mono: ${s.font_family};\n") }
+    if s.font_size > 0 {
+        out.push("  --fs: ${s.font_size}px;\n")
+        // keep the line height in proportion (21px at the default 13.5px)
+        out.push("  --lh: ${(s.font_size * 155 + 50) / 100}px;\n")
+    }
+    out.push("}\n")
+    out
+}
+
+priv fn read_small(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 1024 * 1024) catch { std.sys.IoError { .. } => return .None }
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+/// fastcode's ANSI palette for dark or light themes (GitHub's), used for every terminal colour
+/// a theme does not set. `background`, `foreground` and `cursor` come from the page's colours.
+pub fn default_terminal(kind: str) -> Vec<Pair> {
+    let names = ["selectionBackground", "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+        "brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite"]
+    let values = if kind == "light" {
+        ["rgba(9, 105, 218, 0.2)", "#24292f", "#cf222e", "#116329", "#4d2d00", "#0969da", "#8250df", "#1b7c83", "#6e7781",
+            "#57606a", "#a40e26", "#1a7f37", "#633c01", "#218bff", "#a475f9", "#3192aa", "#8c959f"]
+    } else {
+        ["rgba(56, 139, 253, 0.35)", "#484f58", "#ff7b72", "#3fb950", "#d29922", "#58a6ff", "#bc8cff", "#39c5cf", "#b1bac4",
+            "#6e7681", "#ffa198", "#56d364", "#e3b341", "#79c0ff", "#d2a8ff", "#56d4dd", "#f0f6fc"]
+    }
+    let out: Vec<Pair> = []
+    for i in 0..names.len() {
+        out.push(Pair { key: names[i].clone(), value: values[i].clone() })
+    }
+    out
+}
+
+priv fn has_error_for(errors: [str], path: str) -> bool {
+    let prefix = "$path:"
+    for e in errors {
+        if e.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// Reads the whole config folder. Never fails: problems end up in `errors`.
+pub fn load_config(dir: str, page: str) -> UserConfig needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let stamp = std.bytes.Bytes.new()
+    let themes = builtin_themes(page)
+    let settings = Settings {}
+    let settings_path = std.path.join(dir, "settings.json")
+    if read_small(settings_path) is .Some(text) {
+        stamp.push_str("settings\0")
+        stamp.push_str(text)
+        settings = parse_settings("settings.json", text, mut errors)
+    }
+    let theme_dir = std.path.join(dir, "themes")
+    let names: Vec<str> = []
+    let listed = try std.sys.Fs.list(theme_dir)
+    if listed is .Ok(entries) {
+        for e in entries {
+            if e.name.ends_with(".json") { names.push(e.name.clone()) }
+        }
+    }
+    names.sort()
+    for name in names {
+        let text = read_small(std.path.join(theme_dir, name)) ?? continue
+        stamp.push_str("\0theme\0")
+        stamp.push_str(name)
+        stamp.push_str("\0")
+        stamp.push_str(text)
+        let id_v: view str = name[0..name.len() - 5]
+        themes.push(parse_theme(id_v.to_owned(), "themes/$name", text, mut errors))
+    }
+    resolve_themes(mut themes, mut errors)
+    // A theme with any problem is left out, so the page never gets half a theme.
+    let usable: Vec<Theme> = []
+    for t in themes {
+        if t.builtin || !has_error_for(errors, t.path) { usable.push(t.clone()) }
+    }
+    themes = usable
+    for i in 0..themes.len() {
+        let full = default_terminal(themes[i].kind)
+        for p in themes[i].terminal.clone() { set_pair(mut full, p.key, p.value) }
+        themes[i].terminal = full
+    }
+    let css = ""
+    for t in themes {
+        if !t.builtin { css.push(theme_css(t)) }
+    }
+    css.push(settings_css(settings))
+    if read_small(std.path.join(dir, "custom.css")) is .Some(extra) {
+        stamp.push_str("\0custom\0")
+        stamp.push_str(extra)
+        if std.text.ascii_lower_str(extra).contains("</style") {
+            errors.push("custom.css: must not contain </style")
+        } else {
+            css.push("/* custom.css */\n")
+            css.push(extra)
+            css.push("\n")
+        }
+    }
+    if !settings.theme.is_empty() && find_theme(themes, settings.theme) is .None {
+        errors.push("settings.json: theme: no theme \"${settings.theme}\" (see `fastcode theme list`)")
+    }
+    UserConfig { version: content_hash(stamp.view_of()), dir: dir.clone(), css, settings, themes, errors }
+}
+
+/// The `<head>` snippet that puts the config into the page before it draws, so the chosen
+/// theme shows without a flash. `</` is escaped so no value can close the script early.
+pub fn config_head(cfg: UserConfig) -> str {
+    let json = std.json.encode(cfg).replace("</", "<\\/")
+    "<style id=\"fc-user-css\">${cfg.css}</style>\n<script>window.FC_CONFIG = $json;</script>\n"
+}
+
+/// Rewrites `settings.json` text with `key` set to the JSON string `value`, keeping every
+/// other setting as it was.
+pub fn settings_with(text: str, key: str, value: str) -> str fails { std.json.Bad } {
+    let fields: Vec<Pair> = []
+    if !text.trim().is_empty() {
+        let it = std.json.Cursor.new(std.bytes.of_str(text))
+        while it.next_field()? is .Some(f) {
+            let k = f.key_str()?
+            let raw = std.text.from_utf8_lossy(f.value.raw()?)
+            fields.push(Pair { key: k, value: raw })
+        }
+    }
+    let quoted = std.bytes.Bytes.new()
+    std.json.push_str_with(mut quoted, value, std.json.PutStrOptions {})
+    set_pair(mut fields, key, std.text.from_utf8_lossy(quoted.view_of()))
+    let out = "{\n"
+    for i in 0..fields.len() {
+        let kq = std.bytes.Bytes.new()
+        std.json.push_str_with(mut kq, fields[i].key, std.json.PutStrOptions {})
+        out.push("  ${std.text.from_utf8_lossy(kq.view_of())}: ${fields[i].value}")
+        out.push(if i + 1 < fields.len() { ",\n" } else { "\n" })
+    }
+    out.push("}\n")
+    out
+}
+
+@derive(std.Json)
+pub struct Selected { theme: str }
+
+/// The theme picker's choice: written to settings.json like `fastcode theme set`, so the file
+/// stays the one place the selected theme lives.
+pub fn select_theme(dir: str, id: str) -> Selected needs { std.sys.Fs } fails { BadPath, std.sys.IoError } {
+    if !valid_id(id) { fail BadPath { path: id.clone() } }
+    let path = std.path.join(dir, "settings.json")
+    let current = read_small(path) ?? ""
+    let next = settings_with(current, "theme", id) catch { std.json.Bad { .. } => fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: path.clone() } }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(next))?
+    Selected { theme: id.clone() }
+}
