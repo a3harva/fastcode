@@ -367,17 +367,16 @@ pub fn agent_status(screen: str, quiet_secs: u64, dead: bool) -> str {
 pub fn last_line(screen: str) -> str {
     let lines = tail_lines(screen, 40)
     let n = lines.len()
-    // The bottom block (input box, spinner, notices, status rows) is the cluster of chrome lines
-    // nearest the bottom: rules and box edges in the last 12 lines and the bottom two thirds of
-    // the screen, at most 5 lines apart (so a short notice boxed between two rules, like pi's,
-    // belongs to it).
+    // The bottom block (input box, spinner, status rows) is the cluster of chrome lines nearest
+    // the bottom: rules and box edges in the last 12 lines and the bottom two thirds of the
+    // screen, at most 2 lines apart.
     let cut = n
     let i = n
     while i > 0 {
         i -= 1
         let chrome = is_chrome(lines[i]) || is_busy_line(lines[i])
-        if chrome && n - i <= 12 && i * 3 >= n && (cut == n || cut - i <= 5) { cut = i }
-        if cut != n && cut - i > 5 { break }
+        if chrome && n - i <= 12 && i * 3 >= n && (cut == n || cut - i <= 2) { cut = i }
+        if cut != n && cut - i > 2 { break }
         if cut == n && n - i > 12 { break }
     }
     let j = cut
@@ -385,6 +384,10 @@ pub fn last_line(screen: str) -> str {
         j -= 1
         let t = lines[j].trim()
         if is_chrome(t) || is_busy_line(t) || is_prompt_line(t) { continue }
+        // a block of text boxed directly between two rules is a notice or an input box, not output
+        let top = j
+        while top > 0 && !lines[top - 1].trim().is_empty() && !is_chrome(lines[top - 1]) { top -= 1 }
+        if top > 0 && is_chrome(lines[top - 1]) && j + 1 < n && is_chrome(lines[j + 1]) { j = top; continue }
         // Agents wrap their own text: join the lines above that look wrapped (at least 60% of the
         // widest text line, on a screen at least 60 wide) into one, up to 4 lines, and keep its end.
         let width: u64 = 0

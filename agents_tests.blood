@@ -189,6 +189,11 @@ test "a short notice boxed in rules above the input box is not the last line" {
     assert last_line(screen) == "Should it say \"Goodbye\" or \"See you\"?"
 }
 
+test "a notice box above the agent's answer is skipped" {
+    let screen = " Ran 2 tests\n\n OK\n\n──────────\n Package Updates Available\n Run pi update\n - pi-background\n──────────\n\n Yes, the tests pass.\n\n──────────\n\n──────────\n~/x (main)\n↑1 ↓2\n"
+    assert last_line(screen) == "Yes, the tests pass."
+}
+
 test "last line ignores rules further up in the scrollback" {
     let screen = "fake agent\ncwd /x\n\n──────────\n> work 3\n\n\nfinished the task: work 3\n? Shall I continue? (y/n)\n\n──────────\n> \n"
     assert last_line(screen) == "? Shall I continue? (y/n)"
