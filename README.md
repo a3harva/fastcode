@@ -36,7 +36,10 @@ See [Memory](#memory) for how this was measured.
   formatting and organize imports from the server. It was the fastest and lightest of the four
   measured. **Setup, usage and the numbers: [docs/typescript.md](docs/typescript.md).** Each
   language's server starts when its first file opens, so a project with both runs both.
-- **Search in files** (Ctrl+Shift+F) across the project.
+- **Go to file** (Ctrl+P) and **search in files** (Ctrl+Shift+F), both following `.gitignore`
+  and fast on 100,000-file projects: a few milliseconds per keystroke in Ctrl+P, and search
+  through `rg` when it is installed (with a built-in fallback). How it works and the numbers:
+  [docs/search.md](docs/search.md).
 - **Git**: the tree marks changed files (`M`, `A`, `D`, `U`), the gutter marks changed lines,
   and **Diff** (Ctrl+D) shows the file against `HEAD`, side by side or unified (Blood's `git` package).
 - **PR view** (the PR button, or Ctrl+Shift+R): every file your branch changed since it left a
@@ -203,6 +206,7 @@ tests/e2e/tslsp-run.sh [tsc|tsgo|vtsls|typescript-language-server]
                       # TypeScript/JavaScript language feature tests (needs the server)
 tests/e2e/term-run.sh # terminal tests: vim, less, top, tmux, python, claude, pi when installed
 tests/e2e/customize-run.sh  # user themes, settings and live reload from a temporary config folder
+tools/search-bench.sh FOLDER [BINARY]  # time Ctrl+P and search in files on a project (docs/search.md)
 (cd web && npm install)   # only to change the editor bundle
 ```
 

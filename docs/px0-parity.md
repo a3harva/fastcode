@@ -427,7 +427,7 @@ never talks to them.
 
 | ID | px0 | px0 evidence | fastcode | Status |
 |---|---|---|---|---|
-| D1 | Fuzzy file finder, boundary/camelCase scoring, highlighted characters, 95k files in ~6 ms | [fuzzy-file-search.md][p-fuzzy]; `internal/fuzzy` | Fuzzy finder with consecutive/boundary scoring, top 200, highlights (`fuzzy` `ui/index.html:2225`, `drawPalette` 2212-2220); file list capped at 50,000 (`server.blood:55`) | ✅ |
+| D1 | Fuzzy file finder, boundary/camelCase scoring, highlighted characters, 95k files in ~6 ms | [fuzzy-file-search.md][p-fuzzy]; `internal/fuzzy` | Fuzzy finder with consecutive/boundary scoring, top 200, highlights (`fuzzy` `ui/index.html:2225`, `drawPalette` 2212-2220); file list from `git ls-files`, up to 200,000 files, a few ms per keystroke on 98k files ([docs/search.md](search.md)) | ✅ |
 | D2 | Tab history boost: recently opened files rank first | [fuzzy-file-search.md][p-fuzzy] | No recency weighting (no "recent"/"mru" in `ui/index.html`) | ❌ |
 | D3 | Command palette (`Ctrl+Shift+P`, `Ctrl+K`, or `>` in `Ctrl+P`) with ~37 commands (File, Preferences, Go to, Threads, Git, Help) | `web/src/palette.js:35-82`; `shortcuts.js:148-161`; seen when running | No command palette. The `#palette` widget is reused for files, line, symbols, interpreter, LSP menu and quick fixes (`openPalette`, `ui/index.html:2211`). `Ctrl+Shift+P` has no handler | ❌ |
 | D4 | `@` symbols, `:` line, theme list with live preview, "Open PR: <url>" | `palette.js:160-195` | `#` project symbols, `:` line (`ui/index.html:2249-2256`) | 🟡 |
@@ -435,7 +435,7 @@ never talks to them.
 | D6 | Regular expressions (Go RE2) | [workspace-search.md][p-search] | Substring only: `ascii_lower_str(...).contains` (`server.blood:462-483`) | ❌ |
 | D7 | Smart case (default), case toggle | [workspace-search.md][p-search]; changelog v0.1.13 | Always case-insensitive | ❌ |
 | D8 | `search.maxResults` 50–10,000 | settings schema | Fixed 2,000 hits, 2 MB/file (`server.blood:459, 468`) | ❌ |
-| D9 | `.gitignore` honoured everywhere, plus `files.exclude` globs | [indexing-and-ignore.md][p-ignore]; `internal/ignore` | Fixed skip list: `node_modules`, `.venv`, `target`, `dist`, `build`… (`skip_dir`, `server.blood:47-53`). No `.gitignore`, no user globs | 🟡 |
+| D9 | `.gitignore` honoured everywhere, plus `files.exclude` globs | [indexing-and-ignore.md][p-ignore]; `internal/ignore` | Quick open and search follow `.gitignore` (`git ls-files`, `rg`) plus a fixed skip list for dependency folders (`search.blood`, [docs/search.md](search.md)). The tree does not, and there are no user globs | 🟡 |
 | D10 | Long lines cut down to the area around the match | [workspace-search.md][p-search] | Shows the line (truncation **unverified**) | ❌ |
 | D11 | Find bar: match-case toggle (v0.1.13). Docs also claim a regex toggle | [in-file-search.md][p-find]; changelog v0.1.13; regex toggle **unverified** in code | Case-insensitive substring only. `ed.find` has a `caseSensitive` parameter that the UI never passes (`web/src/editor.js:565-573`). No replace either (CodeMirror `searchKeymap` is imported but not loaded, `editor.js:19`) | ❌ |
 | D12 | Find bar with count, selection pre-seed, Enter/Shift+Enter, F3 | [in-file-search.md][p-find] | `#findbar` with counter, pre-fill, Enter/Shift+Enter, ≤20,000 matches (`ui/index.html:2147-2204`) | ✅ |
