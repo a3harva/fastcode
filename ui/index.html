@@ -3234,6 +3234,8 @@ async function agShowTerm(a) {
     await loadTermJs();
     if (AG.terms.has(a.pane) || AG.sel !== a.pane || !AG.open) { if (AG.terms.has(a.pane)) agShowTerm(a); return; }
     const pane = document.createElement("div"); pane.className = "agpane"; $("#ag-term").appendChild(pane);
+    // a click in the terminal takes the window size back even when it already has the focus
+    pane.addEventListener("mousedown", () => { const y = AG.terms.get(a.pane); if (y) agTakeOver(y); }, true);
     x = { pane, session: a.session, used: 0, t: performance.now(), resizedAt: performance.now() };
     const tf = termFont();
     x.h = FCT.create(pane, {
