@@ -4,7 +4,8 @@
 
 fastcode is a browser-based editor. Its look is customised through files in a config
 folder, not in its source: **do not edit or rebuild fastcode**. Open fastcode pages pick up
-changes to these files within about 2 seconds, with no reload.
+changes to these files within about 2 seconds, with no reload. This guide is complete: you
+don't need fastcode's source to customise it.
 
 Config folder: `~/.config/fastcode`
 (`$FASTCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/fastcode`, else `~/.config/fastcode`)
@@ -22,6 +23,9 @@ PATH, use `"$FASTCODE_BIN" ...` instead.
 
 1. `fastcode theme list` shows the theme ids; `*` marks the selected one.
 2. `fastcode theme set <id>` selects one.
+
+The selected theme lives only in `settings.json` (`"theme"`); the theme button in the page
+writes there too, so nothing in the browser overrides it.
 
 If the theme asked for is not listed (for example Gruvbox, Nord, Solarized, Dracula), add it
 first as below, then set it.
