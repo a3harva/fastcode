@@ -1,0 +1,177 @@
+namespace fastcode
+
+// Screens captured with `tmux capture-pane -p -J` (trimmed), used as fixtures.
+
+priv const PI_WORKING: str = """
+     I'm checking whether the pane's marker could be ordinary output text.
+    
+     $ tmux capture-pane -p -J -t %12 -S -40 | tail -25
+    
+     Elapsed 0.0s
+    
+    
+    ── ⠴ Working ─────────────────────────────────────────
+    
+    ──────────────────────────────────────────────────────
+    ~/src/app (feat/x)
+    ↑633 ↓20k R1.9M W133k CH99.6% $1.847 (sub) 15.2%/1.0M (auto)      model • medium
+    """
+
+priv const PI_WAITING: str = """
+     - Cleanup: kill only the sessions it created.
+    
+     You'll hear from me twice: once at the checkpoint.
+    
+    ──────────────────────────────────────────────────────
+    
+    ──────────────────────────────────────────────────────
+    ~/src/app (main)
+    ↑600 ↓61k R11M W283k CH99.9% $5.760 (sub) 18.5%/1.0M (auto)      model • medium
+    """
+
+priv const CLAUDE_WORKING: str = """
+    ● Update(src/lib.rs)
+      ⎿  Updated src/lib.rs with 3 additions
+    
+    ✻ Thinking… (12s · esc to interrupt)
+    
+    ╭──────────────────────────────────────────────╮
+    │ >                                            │
+    ╰──────────────────────────────────────────────╯
+      ? for shortcuts
+    """
+
+priv const SHELL_SCREEN: str = """
+    $ make test
+    ok 12 passed
+    $
+    """
+
+priv const PORCELAIN: str = """
+    worktree /src/app
+    HEAD 1111111111111111111111111111111111111111
+    branch refs/heads/main
+
+    worktree /src/app-wt/feature
+    HEAD 2222222222222222222222222222222222222222
+    branch refs/heads/feat/x
+
+    worktree /src/app-wt/detached
+    HEAD 3333333333333333333333333333333333333333
+    detached
+
+    """
+
+test "worktree list parses, bare entries skipped" {
+    let w = parse_worktrees(PORCELAIN)
+    assert w.len() == 3
+    assert w[0] == Worktree { path: "/src/app", branch: "main" }
+    assert w[1] == Worktree { path: "/src/app-wt/feature", branch: "feat/x" }
+    assert w[2] == Worktree { path: "/src/app-wt/detached", branch: "" }
+    assert parse_worktrees("worktree /srv/repo.git\nbare\n\nworktree /src/co\nbranch refs/heads/dev\n").len() == 1
+}
+
+test "a pane belongs to the deepest worktree that contains it" {
+    let w = parse_worktrees(PORCELAIN)
+    assert match_worktree("/src/app", w) == .Some(0)
+    assert match_worktree("/src/app/sub/dir", w) == .Some(0)
+    assert match_worktree("/src/app-wt/feature/src", w) == .Some(1)
+    assert match_worktree("/src/application", w) == .None
+    assert match_worktree("/elsewhere", w) == .None
+    let nested = [Worktree { path: "/r" }, Worktree { path: "/r/.worktrees/a", branch: "a" }]
+    assert match_worktree("/r/.worktrees/a/x", nested) == .Some(1)
+}
+
+test "agents are recognised by program or by the script an interpreter runs" {
+    assert tool_of("pi") == "pi"
+    assert tool_of("/home/u/.local/bin/claude --resume") == "claude"
+    assert tool_of("-zsh") == ""
+    assert tool_of("node /usr/lib/node_modules/@openai/codex/bin/codex.js") == "codex"
+    assert tool_of("node /home/u/.npm/bin/pi") == "pi"
+    assert tool_of("node --no-warnings /opt/gemini.mjs") == "gemini"
+    assert tool_of("node /x/node_modules/@anthropic-ai/claude-code/cli.js") == "claude"
+    assert tool_of("python3 -m aider --model x") == "aider"
+    assert tool_of("/usr/bin/python3 /home/u/.local/bin/aider") == "aider"
+    assert tool_of("node server.js") == ""
+    assert tool_of("vim pi.txt") == ""
+    assert tool_of("") == ""
+}
+
+test "the nearest agent in the pane's process tree wins" {
+    let procs = parse_ps("""
+          100     1 -zsh
+          200   100 pi
+          300   200 /home/u/.local/bin/claude -p --model x
+          400   100 sleep 10
+          500     1 claude
+        """)
+    assert procs.len() == 5
+    assert procs[2] == Proc { pid: 300, ppid: 200, args: "/home/u/.local/bin/claude -p --model x" }
+    assert detect_tool(100, "zsh", procs) == "pi"
+    assert detect_tool(100, "claude", procs) == "claude"
+    assert detect_tool(400, "sleep", procs) == ""
+    assert detect_tool(999, "zsh", procs) == ""
+}
+
+test "panes and clients parse" {
+    let panes = parse_panes("work\t1700000000\t%3\t4242\tnode\t/src/app\t1700000100\tMy task\t0\t1\nbroken line\n")
+    assert panes.len() == 1
+    assert panes[0] == PaneInfo { session: "work", created: 1700000000, pane: "%3", pid: 4242, command: "node", path: "/src/app", activity: 1700000100, name: "My task", dead: false, window: "1" }
+    let clients = parse_clients("work\t133\t37\tattached,UTF-8\t50\nwork\t90\t30\tattached,ignore-size,UTF-8\t90\nwork\t80\t24\tattached\t10\nother\t10\t10\tattached\t99\n")
+    assert user_client_size("work", clients) == (133u64, 37u64)
+    assert user_client_size("other", clients) == (10u64, 10u64)
+    assert user_client_size("none", clients) == (0u64, 0u64)
+}
+
+test "status: busy markers, recent output, quiet" {
+    assert screen_busy(PI_WORKING) && screen_busy(CLAUDE_WORKING)
+    assert !screen_busy(PI_WAITING) && !screen_busy(SHELL_SCREEN)
+    assert agent_status(PI_WORKING, 100, false) == "working"
+    assert agent_status(PI_WAITING, 100, false) == "waiting"
+    assert agent_status(PI_WAITING, 1, false) == "working"
+    assert agent_status(PI_WORKING, 0, true) == "exited"
+    assert !is_busy_line("Working tree clean")
+    assert is_busy_line("⠋ Working ──── 3s")
+}
+
+test "last line skips the input box, spinners, prompts and rules" {
+    assert last_line(PI_WORKING) == "$ tmux capture-pane -p -J -t %12 -S -40 | tail -25"
+    assert last_line(PI_WAITING) == "You'll hear from me twice: once at the checkpoint."
+    assert last_line(CLAUDE_WORKING) == "⎿  Updated src/lib.rs with 3 additions"
+    assert last_line(SHELL_SCREEN) == "ok 12 passed"
+    assert last_line("") == ""
+    let long = "x".repeat(300)
+    assert last_line(long).len() < 170
+}
+
+test "agents are built only for this project's worktrees, never fastcode's own sessions" {
+    let w = parse_worktrees(PORCELAIN)
+    let panes = parse_panes("a\t10\t%1\t100\tpi\t/src/app\t50\t\t0\t1\nb\t11\t%2\t200\tzsh\t/src/app-wt/feature\t60\tNice name\t0\t1\nc\t12\t%3\t300\tpi\t/tmp/other\t70\t\t0\t1\nfc-view-1\t13\t%4\t400\tpi\t/src/app\t80\t\t0\t1\nd\t14\t%5\t500\tzsh\t/src/app\t90\t\t0\t1\n")
+    let procs = parse_ps("200 1 zsh\n201 200 node /x/bin/codex\n500 1 zsh\n")
+    let agents = build_agents("/src/app", 100, w, panes, [], procs, ["b@11"])
+    assert agents.len() == 2
+    assert agents[0].session == "a" && agents[0].tool == "pi" && agents[0].main_checkout && agents[0].branch == "main" && !agents[0].hidden
+    assert agents[1].name == "Nice name" && agents[1].tool == "codex" && !agents[1].main_checkout && agents[1].branch == "feat/x" && agents[1].hidden
+    assert agents[1].key == "b@11"
+    apply_details(mut agents, 100, "%1\0${PI_WORKING}\u{1e}%2\0${PI_WAITING}\u{1e}ahead\0/src/app-wt/feature\0 3\n\u{1e}")
+    assert agents[0].status == "working" && agents[1].status == "waiting"
+    assert agents[1].ahead == 3 && agents[0].ahead == 0
+    sort_agents(mut agents)
+    assert agents[0].session == "b"
+}
+
+test "tmux flags and session names" {
+    assert tmux_prefix(.Some("fc-e2e"), .Some("/tmp/tmux-1/default,1,2")) == ["-L", "fc-e2e"]
+    assert tmux_prefix(.Some("/tmp/s.sock"), .None) == ["-S", "/tmp/s.sock"]
+    assert tmux_prefix(.None, .Some("/tmp/tmux-1/default,123,0")) == ["-S", "/tmp/tmux-1/default"]
+    assert tmux_prefix(.None, .None).is_empty()
+    assert valid_session_name("pi-fastcode_2") && valid_session_name("0")
+    assert !valid_session_name("") && !valid_session_name("-t") && !valid_session_name("a b") && !valid_session_name("a;rm")
+    assert !valid_session_name("x:1") && !valid_session_name("a.b") && !valid_session_name("=x")
+    assert tmux_attach_args(["-L", "s"], "work") == ["-L", "s", "attach-session", "-f", "ignore-size", "-t", "=work"]
+}
+
+test "an agent terminal is asked for with tmux=" {
+    let u = parse_upgrade("GET /term?t=abc&tmux=my-agent&cols=133&rows=37 HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\nOrigin: http://127.0.0.1:1")
+    assert u.ok && u.tmux == "my-agent" && u.cols == 133u16 && u.rows == 37u16
+}
