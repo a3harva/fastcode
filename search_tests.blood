@@ -111,3 +111,25 @@ test "search skips dependency folders everywhere, build and dist only outside gi
     assert in_search_skipped_dir("web/node_modules/x.js")
     assert !in_search_skipped_dir("build/gulpfile.js")
 }
+
+test "find_fold agrees with a plain scan across block edges" {
+    let hay = "x".repeat(29)
+    hay.push("AbC")
+    hay.push("y".repeat(40))
+    hay.push("aBc")
+    hay.push("a")
+    let h: [u8] = hay
+    assert find_fold(h, 0, "abc") == 29
+    assert find_fold(h, 30, "abc") == 72
+    assert find_fold(h, 73, "abc") == h.len()
+    assert find_fold(h, 0, "a") == 29
+    assert find_fold(h, 73, "a") == 75
+    assert find_fold(h, 0, "bcy") == 30
+    assert find_fold(h, 0, "cay") == h.len()
+    for start in 0..40u64 {
+        let s = "-".repeat(start)
+        s.push("NeedLe")
+        s.push("-".repeat(50))
+        assert find_fold(s, 0, "needle") == start
+    }
+}

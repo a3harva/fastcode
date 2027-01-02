@@ -269,25 +269,41 @@ pub fn preview(line: [u8], at: u64, qlen: u64) -> str {
 }
 
 /// Byte offset of the first ASCII-case-insensitive match of `needle` (already lowercased) in
-/// `hay[from..]`, or `hay.len()` when there is none.
+/// `hay[from..]`, or `hay.len()` when there is none. Compares the needle's first two bytes 32
+/// positions at a time, and checks the rest only where both match.
 pub fn find_fold(hay: [u8], from: u64, needle: [u8]) -> u64 {
     let n = needle.len()
     let len = hay.len()
     if n == 0 { return from }
-    if n > len { return len }
+    if n > len || from > len - n { return len }
     let last = len - n
-    let first = needle[0]
-    let upper = if first >= 'a' && first <= 'z' { first - 32 } else { first }
+    let off: u64 = if n > 1 { 1 } else { 0 }
+    let s0 = std.simd.u8x32.splat(needle[0])
+    let s1 = std.simd.u8x32.splat(needle[off])
     let i = from
+    while i + 32 + off <= len && i <= last {
+        let a = std.simd.u8x32.load_slice(hay, i).to_ascii_lower()
+        let b = std.simd.u8x32.load_slice(hay, i + off).to_ascii_lower()
+        let bits = ((a == s0) & (b == s1)).bitmask()
+        while bits != 0 {
+            let k = i + bits.trailing_zeros().to_u64()
+            if k > last { return len }
+            if eq_fold(hay, k, needle) { return k }
+            bits = bits & (bits - 1)
+        }
+        i += 32
+    }
     while i <= last {
-        let hit = hay.find_byte2(i, last + 1, first, upper)
-        if hit > last { return len }
-        let k: u64 = 1
-        while k < n && std.text.ascii_lower(hay[hit + k]) == needle[k] { k += 1 }
-        if k == n { return hit }
-        i = hit + 1
+        if eq_fold(hay, i, needle) { return i }
+        i += 1
     }
     len
+}
+
+priv fn eq_fold(hay: [u8], at: u64, needle: [u8]) -> bool {
+    let k: u64 = 0
+    while k < needle.len() && std.text.ascii_lower(hay[at + k]) == needle[k] { k += 1 }
+    k == needle.len()
 }
 
 priv fn looks_searchable(bytes: [u8]) -> bool {
@@ -308,8 +324,9 @@ pub fn search_builtin(root: str, q: str) -> Hits needs { std.sys.Fs, std.sys.Pro
     let files = list_files(root)
     for rel in files.files {
         if git && in_search_skipped_dir(rel) { continue }
-        let data = std.sys.Fs.read(std.path.join(root, rel)) catch { std.sys.IoError { .. } => continue }
-        let bytes: [u8] = data
+        // files over the limit fail here without being read
+        let data = std.sys.Fs.read_regular_bounded(std.path.join(root, rel), MAX_SEARCH_BYTES) catch { std.sys.IoError { .. } => continue }
+        let bytes: [u8] = data.view_of()
         let len = bytes.len()
         let m = find_fold(bytes, 0, needle)
         if m == len || !looks_searchable(bytes) { continue }
