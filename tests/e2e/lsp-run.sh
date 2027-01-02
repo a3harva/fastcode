@@ -12,6 +12,9 @@ fi
 cp "$here/lsp.mjs" "$work/lsp.mjs"
 sh "$here/pyfixture.sh" "$work/pyfix"
 log="$work/lsp-server.log"
+# a private config folder, so the tests never touch the real ~/.config/fastcode
+FASTCODE_CONFIG_DIR="$work/lsp-config"; export FASTCODE_CONFIG_DIR
+rm -rf "$FASTCODE_CONFIG_DIR"
 "$repo/fastcode" --no-open --port 0 "$work/pyfix" >"$log" 2>&1 &
 pid=$!
 trap 'kill $pid 2>/dev/null || true' EXIT
