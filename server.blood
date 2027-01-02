@@ -109,14 +109,18 @@ priv struct Query {
     q: str = ""
     server: str = ""
     mode: str = ""
+    lang: str = ""
 }
 
 /// The largest file opened as text; bigger files are shown as binary.
 const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024
 
 pub layer App.Editor(move root: str, move token: str, term_port: u16, move config: str): http.App needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
-    let hub: std.sync.Shared<std.sync.Mutex<LspHub>> = std.sync.Shared.new_mutex<LspHub>(LspHub.new())
-    defer lsp_release(move hub)
+    // one language server per language: Python, and TypeScript (which also serves JavaScript)
+    let py_hub: std.sync.Shared<std.sync.Mutex<LspHub>> = std.sync.Shared.new_mutex<LspHub>(LspHub.new())
+    defer lsp_release(move py_hub)
+    let ts_hub: std.sync.Shared<std.sync.Mutex<LspHub>> = std.sync.Shared.new_mutex<LspHub>(LspHub.new())
+    defer lsp_release(move ts_hub)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
@@ -173,7 +177,9 @@ pub layer App.Editor(move root: str, move token: str, term_port: u16, move confi
                 .with_header("Cache-Control", "no-cache")
         }
         if req.route_id >= 17 && req.route_id <= 19 {
-            return lsp_route(req, root, token, hub)
+            let lang = parse_query(req.query()).lang
+            if lang == "typescript" { return lsp_route(req, root, token, "typescript", ts_hub) }
+            return lsp_route(req, root, token, "python", py_hub)
         }
         try {
             route(req, root, token, term_port, config)?
@@ -188,7 +194,7 @@ pub layer App.Editor(move root: str, move token: str, term_port: u16, move confi
     }
 }
 
-priv fn lsp_route(req: http.Request, root: str, token: str, hub: view std.sync.Shared<std.sync.Mutex<LspHub>>) -> http.Response
+priv fn lsp_route(req: http.Request, root: str, token: str, lang: str, hub: view std.sync.Shared<std.sync.Mutex<LspHub>>) -> http.Response
     needs { pty.PtySys, std.os.Libc } {
     let q = parse_query(req.query())
     if q.t != token { return error_json(403, "forbidden", "missing or wrong session token") }
@@ -197,7 +203,7 @@ priv fn lsp_route(req: http.Request, root: str, token: str, hub: view std.sync.S
     let r: Result<http.Response, LspError> = std.sync.Shared.with_mutex(hub, { mut h =>
         try {
             match id {
-                17 => http.Response.json(200, lsp_start(mut h, root, q.server)?)
+                17 => http.Response.json(200, lsp_start(mut h, root, lang, q.server)?)
                 18 => json_bytes(lsp_send(mut h, q.sid, body)?)
                 _ => json_bytes(lsp_recv(mut h, q.sid, q.wait)?)
             }
@@ -273,6 +279,7 @@ priv fn parse_query(raw: [u8]) -> Query {
             "q" => q.q = p.value
             "server" => q.server = p.value
             "mode" => q.mode = p.value
+            "lang" => q.lang = p.value
             _ => {}
         }
     }
@@ -501,11 +508,20 @@ priv fn text_is_boundary(s: str, i: u64) -> bool {
     i >= s.len() || (s.byte(i) & 192) != 128
 }
 
-/// A Python source outside the project, read-only: where go to definition lands in installed
-/// packages and the type checker's bundled stubs. Only `.py` and `.pyi` files are served.
+/// Source files go to definition may land in outside the project: Python, TypeScript and
+/// JavaScript (installed packages, type stubs, TypeScript's `lib.*.d.ts`).
+pub fn is_source_ext(ext: str) -> bool {
+    match ext {
+        "py" | "pyi" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => true
+        _ => false
+    }
+}
+
+/// A source file outside the project, read-only: where go to definition lands in installed
+/// packages and the type checker's bundled stubs. Only source files (`is_source_ext`) are served.
 priv fn external_file(path: str) -> Opened needs { std.sys.Fs } fails { BadPath, std.sys.IoError, std.Malformed } {
     let ext = lower_ext(path)
-    if !path.starts_with("/") || path.contains("\0") || (ext != "py" && ext != "pyi") {
+    if !path.starts_with("/") || path.contains("\0") || !is_source_ext(ext) {
         fail BadPath { path: path.clone() }
     }
     for seg in path.split("/") {
@@ -515,5 +531,6 @@ priv fn external_file(path: str) -> Opened needs { std.sys.Fs } fails { BadPath,
     if st.kind is .Dir || st.len > MAX_TEXT_BYTES { fail BadPath { path: path.clone() } }
     let bytes = std.sys.Fs.read(path)?
     let text = std.text.from_utf8(bytes)?
-    Opened { path: path.clone(), kind: "text", mime: "text/x-python", size: st.len, hash: content_hash(bytes), text, blocks: [], lines: [] }
+    let mime = if ext == "py" || ext == "pyi" { "text/x-python" } else { "text/javascript" }
+    Opened { path: path.clone(), kind: "text", mime, size: st.len, hash: content_hash(bytes), text, blocks: [], lines: [] }
 }

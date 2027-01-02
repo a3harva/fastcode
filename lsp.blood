@@ -1,7 +1,8 @@
 namespace fastcode
 
 // The language server bridge. The browser runs the LSP client (CodeMirror's); this side keeps
-// one language server process alive and moves JSON-RPC messages between it and the page.
+// one language server process alive per language (one `LspHub` each) and moves JSON-RPC
+// messages between it and the page. `lsp_servers` says which servers each language tries.
 //
 // Blood's `std.sys.Process.run` waits for a child and gives it no input, so the server runs
 // under a pseudo-terminal (`pty`), put in raw mode first (`stty raw -echo -iexten`) so every
@@ -31,28 +32,68 @@ pub struct LspStarted {
     server: str
 }
 
-/// Which servers to try, best first. basedpyright adds inlay hints, semantic tokens and
-/// import quick fixes on top of Pyright.
+/// Starts the first server found: `$1` is the preferred one ("" = automatic), the rest are the
+/// language's servers, best first. Servers installed with uv, npm (also under nvm), pnpm, bun or
+/// in the project's own `node_modules` are found even when they are not on `PATH`.
 priv const START_SCRIPT: str = r#"
 stty raw -echo -iexten 2>/dev/null
 PATH="$PATH:$HOME/.local/bin"
-# $1 is the preferred server ("" = automatic); then ty, basedpyright, pyright.
-for s in "$1" ty basedpyright-langserver pyright-langserver; do
+for d in "$PWD/node_modules/.bin" "$HOME/.npm-global/bin" "$HOME/.local/share/pnpm" "$HOME/.bun/bin" "$HOME"/.nvm/versions/node/*/bin; do
+    [ -d "$d" ] && PATH="$PATH:$d"
+done
+for s in "$@"; do
     [ -n "$s" ] || continue
     if command -v "$s" >/dev/null 2>&1; then
+        # `tsc` has the native language server from TypeScript 7 on; older ones are skipped
+        if [ "$s" = tsc ] && ! tsc --version 2>/dev/null | grep -Eq 'Version ([7-9]|[1-9][0-9])\.'; then continue; fi
         printf 'READY:%s\n' "$s"
         # stderr shares the pty with the messages, so logs would corrupt the stream
-        if [ "$s" = ty ]; then exec ty server 2>/dev/null; fi
-        exec "$s" --stdio 2>/dev/null
+        case "$s" in
+            ty) exec ty server 2>/dev/null ;;
+            tsc | tsgo) exec "$s" --lsp --stdio 2>/dev/null ;;
+            *) exec "$s" --stdio 2>/dev/null ;;
+        esac
     fi
 done
 printf 'READY:none\n'
 exec sleep 1
 "#
 
-/// The language servers fastcode knows how to start.
-pub fn is_known_server(name: str) -> bool {
-    name == "ty" || name == "basedpyright-langserver" || name == "pyright-langserver"
+/// The language servers fastcode runs for `lang` (`python` or `typescript`, which also covers
+/// JavaScript), best first. For Python, basedpyright adds inlay hints, semantic tokens and import
+/// quick fixes on top of Pyright. For TypeScript, the native server of TypeScript 7 (`tsc --lsp`,
+/// or `tsgo` from the nightly `@typescript/native-preview`) starts and answers fastest and uses
+/// the least memory; vtsls and typescript-language-server wrap the older Node.js tsserver (see
+/// docs/typescript.md for the numbers).
+pub fn lsp_servers(lang: str) -> Vec<str> {
+    match lang {
+        "python" => ["ty", "basedpyright-langserver", "pyright-langserver"]
+        "typescript" => ["tsc", "tsgo", "vtsls", "typescript-language-server"]
+        _ => []
+    }
+}
+
+/// Whether fastcode knows how to start `name` for `lang`.
+pub fn is_known_server(lang: str, name: str) -> bool {
+    lsp_servers(lang).contains(name)
+}
+
+/// What to tell the user when none of `lang`'s servers is installed.
+pub fn missing_server_message(lang: str) -> str {
+    match lang {
+        "typescript" => "no TypeScript language server found: install TypeScript 7 with `npm install -g typescript` (or tsgo, vtsls, typescript-language-server)"
+        "python" => "no Python language server found: install ty with `uv tool install ty` (or basedpyright / pyright)"
+        _ => "fastcode has no language server for $lang"
+    }
+}
+
+/// The arguments for `sh -c START_SCRIPT`: the preferred server (if it is one of `lang`'s), then
+/// all of `lang`'s servers in order.
+pub fn start_args(lang: str, prefer: str) -> Vec<str> {
+    let args: Vec<str> = ["-c", START_SCRIPT, "sh"]
+    args.push(if is_known_server(lang, prefer) { prefer.clone() } else { "" })
+    for s in lsp_servers(lang) { args.push(s.clone()) }
+    args
 }
 
 /// Stops the running server, if any.
@@ -65,11 +106,11 @@ pub fn lsp_stop(mut h: LspHub) needs { pty.PtySys, std.os.Libc } {
 }
 
 /// Starts a fresh server for the page (stopping any earlier one) and returns its session id.
-pub fn lsp_start(mut h: LspHub, root: str, prefer: str) -> LspStarted needs { pty.PtySys, std.os.Libc } fails { LspError } {
+pub fn lsp_start(mut h: LspHub, root: str, lang: str, prefer: str) -> LspStarted needs { pty.PtySys, std.os.Libc } fails { LspError } {
     lsp_stop(mut h)
+    if lsp_servers(lang).is_empty() { fail LspError { status: 400, message: missing_server_message(lang) } }
     let opts = pty.SpawnOptions { cwd: root.clone(), size: pty.WinSize.new(50u16, 500u16) }
-    let wanted = if is_known_server(prefer) { prefer.clone() } else { "" }
-    let p = pty.Pty.spawn("/bin/sh", ["-c", START_SCRIPT, "sh", wanted], opts) catch {
+    let p = pty.Pty.spawn("/bin/sh", start_args(lang, prefer), opts) catch {
         std.sys.IoError { kind, path } => fail LspError { status: 500, message: "cannot start a language server: ${kind} $path" }
     }
     let deadline = std.perf.now_ns() + 10 * 1000 * 1000 * 1000
@@ -97,7 +138,7 @@ pub fn lsp_start(mut h: LspHub, root: str, prefer: str) -> LspStarted needs { pt
     if !ok || server == "none" {
         let _ = pty.Pty.kill_and_close(move p)
         h.buf.clear()
-        let why = if ok { "no Python language server found: install ty with `uv tool install ty` (or basedpyright / pyright)" } else { "the language server did not start" }
+        let why = if ok { missing_server_message(lang) } else { "the language server did not start" }
         fail LspError { status: 503, message: why }
     }
     std.Vec.push_linear<pty.Pty>(mut h.procs, move p)

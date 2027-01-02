@@ -38,3 +38,26 @@ test "log text before a frame is skipped" {
     assert std.text.from_utf8_lossy(out.view_of()) == "{\"a\":1}"
     assert buf.is_empty()
 }
+
+test "each language has its own servers, best first" {
+    assert lsp_servers("python") == ["ty", "basedpyright-langserver", "pyright-langserver"]
+    assert lsp_servers("typescript") == ["tsc", "tsgo", "vtsls", "typescript-language-server"]
+    assert lsp_servers("rust").is_empty()
+    assert is_known_server("typescript", "typescript-language-server")
+    assert !is_known_server("python", "tsgo") && !is_known_server("typescript", "ty")
+    assert missing_server_message("typescript").contains("npm install -g typescript")
+    assert missing_server_message("python").contains("uv tool install ty")
+}
+
+test "start_args puts a known preferred server first and ignores an unknown one" {
+    let a = start_args("typescript", "vtsls")
+    assert a[3] == "vtsls" && a[4] == "tsc" && a.len() == 8
+    let b = start_args("python", "tsgo")
+    assert b[3] == "" && b[4] == "ty"
+    assert start_args("python", "")[2] == "sh"
+}
+
+test "library sources of every supported language can be opened" {
+    assert is_source_ext("py") && is_source_ext("pyi") && is_source_ext("ts") && is_source_ext("mjs") && is_source_ext("tsx")
+    assert !is_source_ext("json") && !is_source_ext("sh") && !is_source_ext("")
+}
