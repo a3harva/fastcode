@@ -42,11 +42,16 @@ export function create(parent, opts) {
 
   function connect() {
     if (T.closed) return;
+    T.cols0 = term.cols; T.rows0 = term.rows;
     const ws = new WebSocket(opts.url(T.sid, term.cols, term.rows));
     ws.binaryType = "arraybuffer";
     T.ws = ws; T.drawn = 0; T.acked = 0;
     let replaying = T.sid !== 0;
-    ws.onopen = () => { for (const b of T.pendingIn.splice(0)) ws.send(b); };
+    ws.onopen = () => {
+      // the size may have changed while connecting
+      if (term.cols !== T.cols0 || term.rows !== T.rows0) ws.send(`r${term.cols}x${term.rows}`);
+      for (const b of T.pendingIn.splice(0)) ws.send(b);
+    };
     ws.onmessage = e => {
       if (typeof e.data === "string") {
         const c = e.data[0];
@@ -81,6 +86,11 @@ export function create(parent, opts) {
     get exited() { return T.exited; },
     setTheme(theme) { term.options.theme = theme; },
     setFontSize(n) { term.options.fontSize = n; try { fit.fit(); } catch (_) {} },
+    // fixed-size terminals (the Agents view matches the user's own tmux client)
+    setFont(family, size) { if (family) term.options.fontFamily = family; if (size) term.options.fontSize = size; },
+    resize(cols, rows) { if (cols !== term.cols || rows !== term.rows) term.resize(cols, rows); },
+    proposed() { try { return fit.proposeDimensions() || null; } catch (_) { return null; } },
+    screenSize() { const el = term.element && term.element.querySelector(".xterm-screen"); return el ? { w: el.offsetWidth, h: el.offsetHeight } : { w: 0, h: 0 }; },
     kill() { if (T.ws && T.ws.readyState === 1 && !T.exited) T.ws.send("k"); },
     dispose() { T.closed = true; try { if (T.ws) T.ws.close(); } catch (_) {} if (gl) gl.dispose(); term.dispose(); },
     detach() { T.closed = true; try { if (T.ws) T.ws.close(); } catch (_) {} },

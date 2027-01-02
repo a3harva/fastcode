@@ -208,7 +208,8 @@ pub fn main() -> u8 {
         let env: Vec<(str, str)> = [("FASTCODE_CONFIG_DIR", cfg_dir.clone()), ("FASTCODE_GUIDE", std.path.join(cfg_dir, "AGENTS.md"))]
         let exe = own_exe()
         if !exe.is_empty() { env.push(("FASTCODE_BIN", exe)) }
-        let tcfg = TermConfig { listener: std.os.into_raw(move tlisten), token: setup.token.clone(), root: setup.root.clone(), shell, http_port: port, env }
+        let tmux = tmux_prefix(std.sys.Env.var_non_empty("FASTCODE_TMUX_SOCKET"), std.sys.Env.var_non_empty("TMUX"))
+        let tcfg = TermConfig { listener: std.os.into_raw(move tlisten), token: setup.token.clone(), root: setup.root.clone(), shell, http_port: port, env, tmux: tmux.clone() }
         let term_thread: Option<std.sys.Thread<u8>> = match std.sys.Thread.spawn(move tcfg, std.sys.Thread.Options { name: Option.Some("fastcode-term") }, { move c => term_serve(c) }) {
             .Ok(t) => Option.Some(t),
             .Err(e) => { let std.sys.Thread.SpawnError { .. } = move e; std.sys.Stdio.eprintln("fastcode: no terminal thread; terminals are off"); Option.None }
@@ -218,7 +219,7 @@ pub fn main() -> u8 {
         if args.open { open_browser(url) }
         // The git packages reach C (directory walking), and only `main` may provide a layer
         // that does.
-        let served: std.Result<(), str> = provide { App.Editor(setup.root.clone(), setup.token.clone(), tport, cfg_dir.clone()) } {
+        let served: std.Result<(), str> = provide { App.Editor(setup.root.clone(), setup.token.clone(), tport, cfg_dir.clone(), tmux.clone()) } {
             let options = http.ServeOptions { config: http.Config { max_body: 64 * 1024 * 1024 } }
             try {
                 http.serve_on(listener, options, { _ => .Continue })?

@@ -537,6 +537,87 @@ i.sev-error { background: var(--err); } i.sev-warning { background: var(--mark-a
 #help dt { display: flex; gap: 3px; justify-content: flex-end; }
 #help dd { margin: 0; color: var(--fg); }
 #toast { position: fixed; bottom: 36px; left: 50%; transform: translateX(-50%); background: var(--bg3); border: 1px solid var(--line); border-radius: var(--r-lg); padding: 7px 14px; font: 12px var(--ui); box-shadow: var(--shadow); z-index: 80; }
+
+/* ---------- Agents view: AI agents in tmux (agents.blood) ---------- */
+:root { --ag-work: var(--accent-fg); --ag-wait: var(--mark-active); --ag-ok: var(--gi); }
+body.agents #side, body.agents #resizer, body.agents #tabs, body.agents #crumbs, body.agents #banner, body.agents #editor, body.agents #panel, body.agents #view-switches, body.agents #btn-fetch { display: none !important; }
+#agents, #agents-proj { display: none; }
+body.agents #agents { display: flex; flex: 1; min-height: 0; }
+body.agents #agents-proj { display: block; flex: 1; text-align: center; font: 12px var(--ui); color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+body.agents .main-top-bar-spacer { display: none; }
+#agents-proj b { color: var(--fg); font-weight: 600; }
+.view-switch .ag-badge { font: 600 10px/14px var(--ui); background: var(--accent); color: var(--on-accent, #fff); border-radius: 8px; padding: 0 5px; }
+.view-switch .ag-badge.warn { background: var(--ag-wait); color: var(--on-mark-active, var(--bg)); }
+#ag-stage { flex: 1; min-width: 0; display: flex; flex-direction: column; margin: 10px 0 10px 10px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--bg); overflow: hidden; }
+#ag-hd { height: 36px; flex: none; display: flex; align-items: center; gap: 9px; padding: 0 8px 0 12px; border-bottom: 1px solid var(--line); background: var(--bg3); font: 12px var(--ui); }
+#ag-hd .nm { font-weight: 600; font-size: 13px; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#ag-hd .meta { color: var(--dim); display: flex; gap: 7px; align-items: center; white-space: nowrap; overflow: hidden; }
+#ag-hd .grow { flex: 1; }
+#ag-term { flex: 1; min-height: 0; position: relative; overflow: hidden; background: var(--bg); }
+#ag-term .agpane { position: absolute; inset: 6px 8px; overflow: hidden; }
+#ag-term .agpane[hidden] { display: none; }
+#ag-ft { height: 26px; flex: none; display: flex; align-items: center; gap: 16px; padding: 0 12px; border-top: 1px solid var(--line); background: var(--bg2); font: 11px var(--mono); color: var(--dim); overflow: hidden; white-space: nowrap; }
+#ag-ft b { color: var(--fg); font-weight: 500; }
+#ag-empty { flex: 1; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 8px; color: var(--dim); font: 13px var(--ui); text-align: center; padding: 20px; }
+#ag-empty .big { font: 700 22px var(--mono); color: var(--fg); }
+#ag-empty code { font: 12px var(--mono); color: var(--accent-fg); }
+#ag-rail { width: 310px; flex: none; display: flex; flex-direction: column; padding: 10px; gap: 8px; min-height: 0; font: 12px var(--ui); }
+#ag-rail-hd { display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-weight: 600; letter-spacing: .07em; color: var(--dim); padding: 0 2px; }
+#ag-rail-hd .scope { font-weight: 400; letter-spacing: 0; color: var(--faint); }
+#ag-cards { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 2px; }
+.ag-card { position: relative; flex: none; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--bg3); padding: 9px 10px 9px 12px; cursor: pointer; }
+.ag-card:hover { border-color: var(--faint); }
+.ag-card.on { border-color: var(--accent); background: var(--sel); }
+.ag-card::before { content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px; border-radius: 2px; background: var(--faint); }
+.ag-card.working::before { background: var(--ag-work); }
+.ag-card.waiting::before { background: var(--ag-wait); }
+.ag-card .r1 { display: flex; align-items: center; gap: 7px; }
+.ag-card .tl { font: 12px var(--mono); color: var(--dim); }
+.ag-card .nm { font-weight: 600; font-size: 13px; color: var(--fg); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ag-card .age { font-size: 11px; color: var(--faint); }
+.ag-st { display: inline-flex; align-items: center; gap: 5px; }
+.ag-card .ag-st { font-size: 11px; margin-top: 4px; display: flex; color: var(--dim); }
+.ag-st.working .lbl { color: var(--ag-work); }
+.ag-st.waiting .lbl { color: var(--fg); }
+.ag-st.exited .lbl { color: var(--faint); }
+.ag-card .last { margin-top: 5px; font: 11px var(--mono); color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ag-card .r3 { display: flex; gap: 5px; margin-top: 7px; flex-wrap: wrap; }
+.ag-chip { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 10px; padding: 0 7px; line-height: 17px; color: var(--dim); white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.ag-chip.br { color: var(--gi); }
+.ag-chip.wt { color: var(--nf); }
+.ag-card .acts { position: absolute; top: 5px; right: 6px; display: flex; gap: 2px; opacity: 0; background: var(--bg3); border-radius: var(--r); }
+.ag-card.on .acts { background: transparent; }
+.ag-card:hover .acts, .ag-card.on .acts, .ag-card:focus-within .acts { opacity: 1; }
+.ag-card:hover .age, .ag-card.on .age { visibility: hidden; }
+.ag-ibtn { width: 24px; height: 24px; border-radius: var(--r); display: inline-flex; align-items: center; justify-content: center; color: var(--dim); flex: none; }
+.ag-ibtn:hover { background: var(--bg4); color: var(--fg); }
+.ag-ibtn.danger:hover { color: var(--err); }
+.ag-ibtn svg { display: block; }
+.ag-spin { width: 10px; height: 10px; border: 2px solid var(--ag-work); border-right-color: transparent; border-radius: 50%; animation: ag-spin .8s linear infinite; flex: none; }
+@keyframes ag-spin { to { transform: rotate(360deg); } }
+.ag-pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--ag-wait); animation: ag-pulse 1.4s ease-in-out infinite; flex: none; }
+@keyframes ag-pulse { 50% { opacity: .35; } }
+.ag-off { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--faint); flex: none; }
+#ag-done { flex: none; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--bg2); }
+#ag-done-hd { height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 10px; cursor: pointer; color: var(--dim); width: 100%; }
+#ag-done-hd:hover { color: var(--fg); }
+#ag-done-hd .car { transition: transform .15s; }
+#ag-done.open #ag-done-hd .car { transform: rotate(90deg); }
+#ag-done-hd .cnt { background: var(--bg4); border-radius: 8px; padding: 0 6px; font-size: 11px; color: var(--fg); }
+#ag-done-list { display: none; max-height: 220px; overflow: auto; border-top: 1px solid var(--line); }
+#ag-done.open #ag-done-list { display: block; }
+.ag-drow { display: flex; align-items: center; gap: 6px; padding: 4px 6px 4px 10px; color: var(--dim); }
+.ag-drow:hover { background: var(--bg3); color: var(--fg); }
+.ag-drow .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ag-drow .nm small { color: var(--faint); font-size: 11px; }
+.ag-drow .ok { color: var(--ag-ok); }
+.ag-note { color: var(--faint); font-size: 12px; padding: 18px 6px; text-align: center; }
+#ag-confirm { position: fixed; z-index: 90; width: 280px; background: var(--bg3); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow); padding: 12px; font: 12px var(--ui); }
+#ag-confirm p { margin: 0 0 10px; color: var(--fg); line-height: 1.5; }
+#ag-confirm code { font-family: var(--mono); color: var(--accent-fg); }
+#ag-confirm .row { display: flex; gap: 6px; justify-content: flex-end; }
+#ag-confirm button { height: 24px; padding: 0 12px; border-radius: var(--r); border: 1px solid var(--line); background: var(--bg4); color: var(--fg); }
+#ag-confirm button.red { background: var(--err); border-color: var(--err); color: var(--on-accent, #fff); }
 </style>
 </head>
 <body>
@@ -569,7 +650,8 @@ i.sev-error { background: var(--err); } i.sev-warning { background: var(--mark-a
   <div id="resizer"></div>
   <section id="main">
     <header class="main-top-bar">
-      <div class="view-switch" id="mode-switch"><button data-mode="code" class="on" title="Code (Ctrl+Shift+C)"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/></svg><span>Code</span></button><button data-mode="pr" title="Pull request: this branch against a base branch (Ctrl+Shift+R)"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M6 8.5v7M18 15.5V9a3 3 0 0 0-3-3h-4"/><path d="m13 3-3 3 3 3"/></svg><span>PR</span></button></div>
+      <div class="view-switch" id="mode-switch"><button data-mode="code" class="on" title="Code (Ctrl+Shift+C)"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/></svg><span>Code</span></button><button data-mode="pr" title="Pull request: this branch against a base branch (Ctrl+Shift+R)"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M6 8.5v7M18 15.5V9a3 3 0 0 0-3-3h-4"/><path d="m13 3-3 3 3 3"/></svg><span>PR</span></button><button data-mode="agents" title="Agents: AI agents running in tmux in this folder and its worktrees (Ctrl+Shift+A)"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M12 8V4M8 14h.01M16 14h.01M9 18h6"/></svg><span>Agents</span><span class="ag-badge" id="ag-badge" hidden></span></button></div>
+      <div id="agents-proj"></div>
       <div class="main-top-bar-spacer"></div>
       <div id="view-switches">
         <div id="md-switch" class="view-switch" hidden>
@@ -616,6 +698,19 @@ i.sev-error { background: var(--err); } i.sev-warning { background: var(--mark-a
       </div>
       <div id="prview" hidden></div>
       <div id="findbar" hidden><input id="find-input" placeholder="Find" spellcheck="false"><span id="find-count"></span><button id="find-prev" title="Previous (Shift+Enter)">↑</button><button id="find-next" title="Next (Enter)">↓</button><button id="find-close" title="Close (Esc)">✕</button></div>
+    </div>
+    <div id="agents">
+      <section id="ag-stage">
+        <div id="ag-hd" hidden><span id="ag-hd-st"></span><span class="nm" id="ag-hd-name"></span><span class="meta" id="ag-hd-meta"></span><span class="grow"></span><button class="ag-ibtn" id="ag-hd-hide" title="Mark completed: hide it in Completed agents (tmux is not touched)"></button><button class="ag-ibtn danger" id="ag-hd-kill" title="Kill its tmux session"></button></div>
+        <div id="ag-term" hidden></div>
+        <div id="ag-ft" hidden></div>
+        <div id="ag-empty"></div>
+      </section>
+      <aside id="ag-rail">
+        <div id="ag-rail-hd"><span>AGENTS</span><span class="scope" id="ag-scope"></span></div>
+        <div id="ag-cards"></div>
+        <div id="ag-done"><button id="ag-done-hd"><svg class="car" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 6 6 6-6 6"/></svg><span>Completed agents</span><span class="cnt" id="ag-done-cnt">0</span></button><div id="ag-done-list"></div></div>
+      </aside>
     </div>
     <div id="panel" hidden><div id="panel-resize" title="Drag to resize"></div><div id="panel-tabs"><button data-tab="problems">Problems</button><button data-tab="refs">References</button><button data-tab="search">Search</button><button data-tab="terminal">Terminal</button><span class="grow"></span><span id="term-list"></span><button id="term-new" class="ptool" title="New terminal (Ctrl+Shift+`)" hidden>+</button><button id="term-kill" class="ptool" title="Kill terminal" hidden><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg></button><button id="panel-max" class="ptool" title="Maximize panel">⤢</button><button id="panel-close" title="Close (Esc)">✕</button></div><div id="panel-body"></div><div id="term-body" hidden></div></div>
     <footer id="status">
@@ -669,6 +764,7 @@ i.sev-error { background: var(--err); } i.sev-warning { background: var(--mark-a
   <dt><kbd>J</kbd> <kbd>K</kbd> · <kbd>V</kbd></dt><dd>PR: next / previous file · mark viewed</dd>
 </dl></div></div>
 <div id="toast" hidden></div>
+<div id="ag-confirm" hidden><p id="ag-confirm-msg"></p><div class="row"><button id="ag-c-no">Cancel</button><button class="red" id="ag-c-yes">Kill session</button></div></div>
 <div id="ctx" hidden></div>
 <script src="/editor.js"></script>
 <script>
@@ -745,7 +841,7 @@ function setTheme(t, remember = true) {
   if (!themeInfo(t)) t = "github-dark";
   document.documentElement.dataset.theme = t;
   if (remember) localStorage.setItem("fastcode.theme", t);
-  try { for (const x of TERMS) x.h.setTheme(termTheme()); } catch (_) { /* terminals not set up yet */ }
+  try { for (const x of TERMS) x.h.setTheme(termTheme()); for (const x of AG.terms.values()) x.h.setTheme(termTheme()); } catch (_) { /* terminals not set up yet */ }
 }
 function applyConfig(cfg) {
   CFG.cfg = cfg; CFG.version = cfg.version;
@@ -2370,7 +2466,7 @@ $("#palette-input").addEventListener("keydown", e => {
     e.preventDefault();
     if (P.mode === "goto") { const n = parseInt($("#palette-input").value.replace(/^:/, ""), 10); closePalette(); if (n && S.active) { pushNav(); gotoLine(S.active, n); } return; }
     if (P.mode === "custom") { const it = P.items[P.idx]; closePalette(); if (it && it.run) it.run(); return; }
-    const it = P.items[P.idx]; closePalette(); if (it && it.run) { it.run(); return; } if (it) { if (S.mode === "pr") setMode("code"); openFile(it.p); }
+    const it = P.items[P.idx]; closePalette(); if (it && it.run) { it.run(); return; } if (it) { if (S.mode !== "code") setMode("code"); openFile(it.p); }
   }
 });
 $("#palette-list").addEventListener("click", e => { const el = e.target.closest(".pal-item"); if (!el) return; const it = P.items[+el.dataset.i]; closePalette(); if (it && it.run) it.run(); else if (it) openFile(it.p); });
@@ -2840,6 +2936,11 @@ function termTheme() {
     ...own,
   };
 }
+// The terminal font: settings.json "terminal" {fontFamily, fontSize}, else the code font at 13px.
+function termFont() {
+  const t = (CFG.cfg && CFG.cfg.settings && CFG.cfg.settings.terminal) || {};
+  return { family: t.font_family || getComputedStyle(document.documentElement).getPropertyValue("--mono"), size: t.font_size || 13 };
+}
 function termUrl(sid, cols, rows) { return `ws://${location.hostname}:${S.termPort}/term?t=${TOKEN}&sid=${sid}&cols=${cols}&rows=${rows}`; }
 function termSessions() { try { return JSON.parse(sessionStorage.getItem("fastcode.terms:" + S.root) || "[]"); } catch (_) { return []; } }
 function saveTermSessions() { sessionStorage.setItem("fastcode.terms:" + S.root, JSON.stringify(TERMS.filter(x => x.h.sid && !x.h.exited).map(x => ({ sid: x.h.sid, name: x.name })))); }
@@ -2851,7 +2952,7 @@ async function newTerminal(sid, name) {
   const pane = document.createElement("div"); pane.className = "tpane"; $("#term-body").appendChild(pane);
   const x = { id, pane, name: name || "", title: "" };
   x.h = FCT.create(pane, {
-    url: (s, c, r) => termUrl(s || sid || 0, c, r), theme: termTheme(), fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono"), fontSize: 13,
+    url: (s, c, r) => termUrl(s || sid || 0, c, r), theme: termTheme(), fontFamily: termFont().family, fontSize: termFont().size,
     onTitle: t => { x.title = t; drawTermList(); },
     onSid: () => saveTermSessions(),
     onExit: () => { drawTermList(); saveTermSessions(); },
@@ -2990,21 +3091,259 @@ async function gotoVia(t, method) {
   await jumpTo(pathOfUri(uri), range.start.line + 1, range.start.character + 1);
 }
 
+/* ---------- Agents view: AI coding agents running in tmux (agents.blood, docs/agents.md) ---------- */
+// Cards on the right come from GET /api/agents, polled every 2 s while the view is open. The
+// centre is the agent's real tmux session: an xterm on the terminal server (term.blood) with
+// `tmux=<session>`, which attaches a tmux client with the `ignore-size` flag. When the user's own
+// terminal is attached too, the xterm takes that client's exact size (scaling its font to fit),
+// so the agent looks exactly as it does there; otherwise it fills the stage and tmux follows it.
+const AG = { list: null, sel: "", timer: 0, terms: new Map(), gone: new Map(), since: new Map(), open: false, confirm: null, inflight: false, t0: 0 };
+const AG_KEEP = 4;   // xterms kept attached (hidden) for quick switching back
+const AG_SVG = {
+  eye: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path d="M3 3l18 18"/></svg>',
+  eyeOpen: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>',
+  x: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+};
+const AG_TOOL = { pi: "π", claude: "✳", codex: "◎", aider: "◆", opencode: "◇", gemini: "✦" };
+const AG_LABEL = { working: "working", waiting: "waiting for input", exited: "exited" };
+$("#ag-hd-hide").innerHTML = AG_SVG.eye; $("#ag-hd-kill").innerHTML = AG_SVG.x;
+function agNow() { return AG.list ? AG.list.now + Math.round((performance.now() - AG.t0) / 1000) : Math.round(Date.now() / 1000); }
+function agAgo(s) { s = Math.max(0, s | 0); return s < 60 ? s + "s" : s < 3600 ? (s / 60 | 0) + "m" : s < 86400 ? (s / 3600 | 0) + "h " + ((s % 3600) / 60 | 0) + "m" : (s / 86400 | 0) + "d"; }
+function agStIcon(st) { return st === "working" ? '<span class="ag-spin"></span>' : st === "waiting" ? '<span class="ag-pulse"></span>' : '<span class="ag-off"></span>'; }
+function agAll() { return AG.list ? AG.list.agents : []; }
+function agFind(pane) { return agAll().find(a => a.pane === pane) || AG.gone.get(pane); }
+// cards: live agents that are not marked completed, then agents that went away this session
+function agCards() { return [...agAll().filter(a => !a.hidden), ...AG.gone.values()]; }
+function agWorktree(a) {
+  if (a.main_checkout) return { chip: "project root", path: a.worktree };
+  return { chip: "⎇ " + baseOf(a.worktree), path: a.worktree };
+}
+function agBranch(a) { return a.branch ? a.branch + (a.ahead && AG.list && AG.list.base && a.branch !== AG.list.base ? ` +${a.ahead}` : "") : "detached"; }
+async function agPoll() {
+  if (AG.inflight) return;
+  AG.inflight = true;
+  let j;
+  try { j = await getJSON("/api/agents"); } catch (e) { AG.inflight = false; return; }
+  AG.inflight = false;
+  const before = new Map(agAll().map(a => [a.pane, a]));
+  AG.list = j; AG.t0 = performance.now();
+  const now = j.now;
+  for (const a of j.agents) {
+    const s = AG.since.get(a.pane);
+    if (!s || s.st !== a.status) AG.since.set(a.pane, { st: a.status, t: s ? now : (a.status === "waiting" ? a.activity : now) });
+    AG.gone.delete(a.pane);
+  }
+  // an agent that disappeared (session killed, agent quit) stays as "exited" until dismissed
+  for (const [pane, a] of before) if (!j.agents.some(b => b.pane === pane) && !a.hidden && !a.killed) AG.gone.set(pane, { ...a, status: "exited" });
+  agBadge();
+  if (AG.open) agDraw();
+}
+function agBadge() {
+  const live = agAll().filter(a => !a.hidden);
+  const working = live.filter(a => a.status === "working").length, waiting = live.filter(a => a.status === "waiting").length;
+  const b = $("#ag-badge");
+  b.hidden = !(working || waiting);
+  b.textContent = waiting || working;
+  b.className = "ag-badge" + (waiting ? " warn" : "");
+  b.title = `${working} working, ${waiting} waiting for input`;
+}
+function agDraw() {
+  const list = agCards(), now = agNow(), j = AG.list;
+  if (AG.sel && !agFind(AG.sel)) AG.sel = "";
+  if (!AG.sel && list.length) AG.sel = list[0].pane;
+  const working = list.filter(a => a.status === "working").length, waiting = list.filter(a => a.status === "waiting").length, hidden = agAll().filter(a => a.hidden);
+  $("#agents-proj").innerHTML = `<b>${esc(j ? j.project : baseOf(S.root))}</b> · ${esc(S.root)} · ${working} working · ${waiting} waiting · ${hidden.length} completed`;
+  const wts = new Set(agAll().map(a => a.worktree));
+  $("#ag-scope").textContent = j ? `this folder${wts.size > 1 ? ` + ${wts.size - 1} worktree${wts.size > 2 ? "s" : ""}` : ""}` : "";
+  $("#ag-cards").innerHTML = list.map(a => {
+    const since = AG.since.get(a.pane), age = a.status === "exited" ? "" : agAgo(now - (since ? since.t : a.activity)), wt = agWorktree(a);
+    return `<div class="ag-card ${a.status}${a.pane === AG.sel ? " on" : ""}" data-pane="${esc(a.pane)}" title="tmux ${esc(a.session)} ${esc(a.pane)}">
+      <div class="r1"><span class="tl" title="${esc(a.tool)}">${AG_TOOL[a.tool] || "▸"}</span><span class="nm">${esc(a.name)}</span><span class="age">${age}</span></div>
+      <div class="acts"><button class="ag-ibtn" data-act="hide" title="${a.status === "exited" ? "Dismiss" : "Mark completed (hide); tmux is not touched"}">${AG_SVG.eye}</button><button class="ag-ibtn danger" data-act="kill" title="${a.status === "exited" ? "Dismiss" : "Kill tmux session"}">${AG_SVG.x}</button></div>
+      <div class="ag-st ${a.status}">${agStIcon(a.status)}<span class="lbl">${AG_LABEL[a.status]}</span><span>· ${esc(a.tool)}${age ? " · " + age : ""}</span></div>
+      <div class="last">${esc(a.last || " ")}</div>
+      <div class="r3"><span class="ag-chip wt" title="${esc(wt.path)}">${esc(wt.chip)}</span><span class="ag-chip br" title="${a.ahead ? a.ahead + " commits ahead of " + esc(j.base) : ""}">${esc(agBranch(a))}</span></div>
+    </div>`;
+  }).join("") || `<div class="ag-note">${j && j.error ? esc(j.error) : "No agents running in this folder or its worktrees."}</div>`;
+  $("#ag-done-cnt").textContent = hidden.length;
+  $("#ag-done-list").innerHTML = hidden.map(a => `<div class="ag-drow" data-pane="${esc(a.pane)}"><span class="ok">✓</span><span class="nm">${esc(a.name)} <small>· ${esc(a.tool)} · ${esc(a.session)}</small></span><button class="ag-ibtn" data-act="unhide" title="Show it again">${AG_SVG.eyeOpen}</button><button class="ag-ibtn danger" data-act="kill" title="Kill tmux session">${AG_SVG.x}</button></div>`).join("") || `<div class="ag-drow" style="color:var(--faint)">Nothing completed yet</div>`;
+  agDrawStage();
+}
+function agDrawStage() {
+  const a = AG.sel && agFind(AG.sel), now = agNow();
+  $("#ag-hd").hidden = $("#ag-term").hidden = $("#ag-ft").hidden = !a;
+  $("#ag-empty").hidden = !!a;
+  if (!a) {
+    $("#ag-empty").innerHTML = `<div class="big">No agent selected</div><div>Agents are tmux panes running pi, claude, codex, aider, opencode or gemini<br>in this folder or one of its git worktrees.</div><div>Start one with <code>tmux new -s my-task -c ${esc(S.root)} pi</code></div>`;
+    for (const x of AG.terms.values()) x.pane.hidden = true;
+    return;
+  }
+  const since = AG.since.get(a.pane);
+  $("#ag-hd-st").innerHTML = agStIcon(a.status);
+  $("#ag-hd-name").textContent = a.name;
+  $("#ag-hd-meta").innerHTML = `<span>${AG_TOOL[a.tool] || ""} ${esc(a.tool)}</span><span>·</span><span class="ag-st ${a.status}"><span class="lbl">${AG_LABEL[a.status]}</span></span>${a.status !== "exited" && since ? `<span>${agAgo(now - since.t)}</span>` : ""}`;
+  $("#ag-hd-hide").title = a.hidden ? "Show it again" : "Mark completed: hide it in Completed agents (tmux is not touched)";
+  $("#ag-hd-hide").innerHTML = a.hidden ? AG_SVG.eyeOpen : AG_SVG.eye;
+  const wt = agWorktree(a), base = AG.list && AG.list.base;
+  $("#ag-ft").innerHTML = `<span>tmux <b>${esc(a.session)}</b> ${esc(a.pane)}</span><span title="${esc(wt.path)}">⎇ <b>${esc(wt.path)}</b></span><span>branch <b>${esc(a.branch || "detached")}</b>${a.ahead && base ? ` (+${a.ahead} vs ${esc(base)})` : ""}</span><span>tool <b>${esc(a.tool)}</b></span><span>running <b>${agAgo(now - a.created)}</b></span><span>last output <b>${a.activity ? agAgo(now - a.activity) + " ago" : "-"}</b></span>`;
+  agShowTerm(a);
+}
+async function agShowTerm(a) {
+  let x = AG.terms.get(a.pane);
+  if (a.status === "exited" && !x) { for (const y of AG.terms.values()) y.pane.hidden = true; return; }
+  if (!x) {
+    if (!S.termPort) { toast("Terminals are not available"); return; }
+    await loadTermJs();
+    if (AG.terms.has(a.pane) || AG.sel !== a.pane || !AG.open) { if (AG.terms.has(a.pane)) agShowTerm(a); return; }
+    const pane = document.createElement("div"); pane.className = "agpane"; $("#ag-term").appendChild(pane);
+    x = { pane, session: a.session, used: 0, t: performance.now() };
+    const tf = termFont();
+    x.h = FCT.create(pane, {
+      url: (s, c, r) => `ws://${location.hostname}:${S.termPort}/term?t=${TOKEN}&tmux=${encodeURIComponent(a.session)}&cols=${c}&rows=${r}`,
+      theme: termTheme(), fontFamily: tf.family, fontSize: tf.size,
+      onLink: uri => window.open(uri, "_blank", "noopener"),
+    });
+    AG.terms.set(a.pane, x);
+    // keep only the most recently used few attached
+    const old = [...AG.terms.entries()].filter(([p]) => p !== a.pane).sort((p, q) => q[1].used - p[1].used);
+    for (const [p, y] of old.slice(AG_KEEP - 1)) agDropTerm(p, y);
+  }
+  x.used = performance.now();
+  for (const [p, y] of AG.terms) y.pane.hidden = p !== a.pane;
+  agSize(x, a);
+  if (!x.shown) { x.shown = true; }
+}
+function agDropTerm(pane, x) { try { x.h.kill(); x.h.dispose(); } catch (_) {} x.pane.remove(); AG.terms.delete(pane); }
+// Size the agent's xterm: the user's own tmux client size when one is attached (font scaled to
+// fit), else the whole stage.
+function agSize(x, a) {
+  requestAnimationFrame(() => {
+    if (x.pane.hidden || !x.pane.isConnected) return;
+    const tf = termFont(), W = x.pane.clientWidth, H = x.pane.clientHeight;
+    if (a.cw && a.ch) {
+      const key = `${a.cw}x${a.ch}:${W}x${H}:${tf.size}`;
+      if (x.sized === key) return;
+      let size = tf.size;
+      x.h.setFont(tf.family, size); x.h.resize(a.cw, a.ch);
+      for (let i = 0; i < 3; i++) {
+        const s = x.h.screenSize(); if (!s.w || !s.h) break;
+        const k = Math.min(1, W / s.w, H / s.h);
+        if (k >= 0.999) break;
+        const next = Math.max(5, Math.floor(size * k * 4) / 4);
+        if (next === size) break;
+        size = next; x.h.setFont(null, size);
+      }
+      x.sized = key;
+    } else {
+      const key = `fit:${W}x${H}:${tf.size}`;
+      if (x.sized === key) return;
+      x.h.setFont(tf.family, tf.size); x.h.fit();
+      x.sized = key;
+    }
+  });
+}
+function agSelect(pane, focus = true) {
+  AG.sel = pane;
+  agDraw();
+  if (focus) requestAnimationFrame(() => { const x = AG.terms.get(pane); if (x) x.h.focus(); });
+}
+function agOpen() {
+  AG.open = true;
+  agDraw();
+  agPoll();
+  clearInterval(AG.timer);
+  AG.timer = setInterval(() => { if (!document.hidden) agPoll(); }, 2000);
+}
+function agClose() {
+  AG.open = false;
+  clearInterval(AG.timer);
+  // leaving the view only detaches: the agents keep running in tmux
+  for (const [p, x] of [...AG.terms]) agDropTerm(p, x);
+  agConfirmClose();
+}
+async function agSetHidden(a, hide) {
+  const r = await postJSON("/api/agents/hide", { q: a.key, mode: hide ? "hide" : "show" }, "");
+  if (!r.ok) { toast("Could not save: " + ((r.json && r.json.message) || r.status)); return; }
+  a.hidden = hide;
+  if (hide) { toast(`“${a.name}” marked completed; its tmux session keeps running`); if (AG.sel === a.pane) { const x = AG.terms.get(a.pane); if (x) agDropTerm(a.pane, x); AG.sel = ""; } }
+  else { toast(`“${a.name}” is back`); AG.sel = a.pane; }
+  agBadge(); agDraw(); agPoll();
+}
+function agAskKill(a, btn) {
+  if (a.status === "exited") { AG.gone.delete(a.pane); if (AG.sel === a.pane) AG.sel = ""; agDraw(); return; }
+  AG.confirm = a;
+  $("#ag-confirm-msg").innerHTML = `Kill tmux session <code>${esc(a.session)}</code>?<br><span style="color:var(--dim)">This stops <b>${esc(a.name)}</b> (${esc(a.tool)}). Its worktree and branch are kept.</span>`;
+  const c = $("#ag-confirm"), r = btn.getBoundingClientRect();
+  c.hidden = false;
+  c.style.top = Math.min(r.bottom + 6, innerHeight - c.offsetHeight - 8) + "px";
+  c.style.left = Math.max(8, Math.min(r.right - c.offsetWidth, innerWidth - c.offsetWidth - 8)) + "px";
+  $("#ag-c-yes").focus();
+}
+function agConfirmClose() { AG.confirm = null; $("#ag-confirm").hidden = true; }
+async function agKill() {
+  const a = AG.confirm; agConfirmClose(); if (!a) return;
+  const r = await postJSON("/api/agents/kill", { q: a.session }, "");
+  if (!r.ok || !r.json.ok) { toast("Could not kill " + a.session + ": " + ((r.json && r.json.message) || r.status)); return; }
+  for (const b of agAll()) if (b.session === a.session) b.killed = true;
+  for (const [p, b] of [...AG.gone]) if (b.session === a.session) AG.gone.delete(p);
+  const x = AG.terms.get(a.pane); if (x) agDropTerm(a.pane, x);
+  if (AG.list) AG.list.agents = AG.list.agents.filter(b => b.session !== a.session);
+  if (AG.sel === a.pane) AG.sel = "";
+  toast(`Killed tmux session ${a.session}`);
+  agBadge(); agDraw(); agPoll();
+}
+$("#ag-cards").addEventListener("click", e => {
+  const card = e.target.closest(".ag-card"); if (!card) return;
+  const a = agFind(card.dataset.pane); if (!a) return;
+  const act = e.target.closest("[data-act]");
+  if (act && act.dataset.act === "hide") { if (a.status === "exited") { AG.gone.delete(a.pane); if (AG.sel === a.pane) AG.sel = ""; agDraw(); } else agSetHidden(a, true); return; }
+  if (act && act.dataset.act === "kill") { agAskKill(a, act); return; }
+  agSelect(a.pane);
+});
+$("#ag-done-list").addEventListener("click", e => {
+  const row = e.target.closest(".ag-drow"), act = e.target.closest("[data-act]");
+  if (!row || !act) return;
+  const a = agFind(row.dataset.pane); if (!a) return;
+  if (act.dataset.act === "unhide") agSetHidden(a, false); else agAskKill(a, act);
+});
+$("#ag-done-hd").onclick = () => $("#ag-done").classList.toggle("open");
+$("#ag-hd-hide").onclick = () => { const a = agFind(AG.sel); if (a) { if (a.status === "exited") { AG.gone.delete(a.pane); AG.sel = ""; agDraw(); } else agSetHidden(a, !a.hidden); } };
+$("#ag-hd-kill").onclick = e => { const a = agFind(AG.sel); if (a) agAskKill(a, e.currentTarget); };
+$("#ag-c-no").onclick = agConfirmClose;
+$("#ag-c-yes").onclick = agKill;
+addEventListener("mousedown", e => { if (AG.confirm && !e.target.closest("#ag-confirm") && !e.target.closest("[data-act=kill],#ag-hd-kill")) agConfirmClose(); }, true);
+addEventListener("resize", () => { if (AG.open) { const a = agFind(AG.sel), x = AG.terms.get(AG.sel); if (a && x) agSize(x, a); } });
+new ResizeObserver(() => { if (AG.open) { const a = agFind(AG.sel), x = AG.terms.get(AG.sel); if (a && x) agSize(x, a); } }).observe($("#ag-term"));
+function agKey(e) {
+  // ↑/↓ (or j/k) pick the previous/next card when the keyboard is not in the terminal
+  if (e.key === "Escape" && AG.confirm) { agConfirmClose(); return true; }
+  if (e.target.closest && e.target.closest(".xterm")) return false;
+  const list = agCards(), i = list.findIndex(a => a.pane === AG.sel);
+  if (e.key === "ArrowDown" || e.key === "j") { if (list[i + 1]) agSelect(list[i + 1].pane, false); return true; }
+  if (e.key === "ArrowUp" || e.key === "k") { if (i > 0) agSelect(list[i - 1].pane, false); return true; }
+  if (e.key === "Enter" && AG.sel) { const x = AG.terms.get(AG.sel); if (x) x.h.focus(); return true; }
+  return false;
+}
+
 /* ---------- PR view: this branch against a base branch ---------- */
 const PR = { data: null, base: "", head: "", branches: null, current: "", viewed: {}, observer: null };
 function prKey() { return "fastcode.pr:" + S.root; }
 function viewedKey() { return "fastcode.viewed:" + S.root + ":" + PR.base + "..." + (PR.head || PR.current); }
 const fileStamp = f => `${f.st}${f.added}/${f.deleted}`;
 function setMode(mode) {
+  const was = S.mode;
   S.mode = mode;
   localStorage.setItem("fastcode.mode:" + S.root, mode);
-  const pr = mode === "pr";
+  const pr = mode === "pr", ag = mode === "agents";
+  document.body.classList.toggle("agents", ag);
+  if (was === "agents" && !ag) agClose();
   for (const b of $$("#mode-switch button")) b.classList.toggle("on", b.dataset.mode === mode);
   $("#prview").hidden = !pr; $("#prside").hidden = !pr;
   $("#tree").hidden = pr; $(".panel-actions").style.visibility = pr ? "hidden" : "";
   $("#tabs").style.display = pr ? "none" : "";
   $("#view-switches").style.visibility = pr ? "hidden" : "";
   closeFind();
+  if (ag) { agOpen(); return; }
   if (pr) {
     hideBanner();
     $("#empty").hidden = true;
@@ -3274,7 +3613,7 @@ addEventListener("keydown", e => {
   if (mod && (e.code === "Backquote" || e.key === "`")) { e.preventDefault(); e.stopPropagation(); if (e.shiftKey) newTerminal(); else toggleTerminal(); return; }
   if (e.target.closest && e.target.closest(".xterm")) {
     // everything goes to the shell except the few app keys VS Code also keeps
-    const keep = (mod && k === "p" && !e.shiftKey) || (mod && e.shiftKey && (k === "p" || k === "f")) || e.key === "F1";
+    const keep = (mod && k === "p" && !e.shiftKey) || (mod && e.shiftKey && (k === "p" || k === "f" || k === "a")) || e.key === "F1";
     if (!keep) return;
   }
   const typing = e.target.closest && e.target.closest("input,textarea,[contenteditable=true],[contenteditable=plaintext-only]");
@@ -3302,8 +3641,10 @@ addEventListener("keydown", e => {
   if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
     e.preventDefault(); const i = S.tabs.indexOf(S.active); const n = S.tabs[(i + (e.key === "ArrowRight" ? 1 : -1) + S.tabs.length) % S.tabs.length]; if (n) activate(n); return;
   }
-  if (e.key === "Escape") { if (!$("#help").hidden) $("#help").hidden = true; else if (!$("#findbar").hidden) closeFind(); else if (!$("#panel").hidden && !e.target.closest(".cm-editor")) closePanel(); return; }
+  if (e.key === "Escape") { if (AG.confirm) agConfirmClose(); else if (!$("#help").hidden) $("#help").hidden = true; else if (!$("#findbar").hidden) closeFind(); else if (!$("#panel").hidden && !e.target.closest(".cm-editor")) closePanel(); return; }
   if (mod && e.shiftKey && k === "r") { e.preventDefault(); setMode(S.mode === "pr" ? "code" : "pr"); return; }
+  if (mod && e.shiftKey && k === "a") { e.preventDefault(); setMode(S.mode === "agents" ? "code" : "agents"); return; }
+  if (S.mode === "agents" && !typing && !mod && !e.altKey && agKey(e)) { e.preventDefault(); return; }
   if (mod && e.shiftKey && k === "c") { e.preventDefault(); setMode("code"); return; }
   if (typing) return;
   if ((e.key === "Delete" || (e.key === "Backspace" && mod)) && S.mode !== "pr" && document.activeElement && (document.activeElement.closest("#side") || document.activeElement === document.body)) {
@@ -3336,7 +3677,8 @@ addEventListener("keydown", e => {
   const target = fromHash || session.active;
   if (target) await openFile(target);
   if (!S.tabs.length) showEmpty();
-  if (localStorage.getItem("fastcode.mode:" + S.root) === "pr") setMode("pr");
+  const savedMode = localStorage.getItem("fastcode.mode:" + S.root);
+  if (savedMode === "pr" || savedMode === "agents") setMode(savedMode); else agPoll();   // agPoll: the Agents button's count
   // list the project's files once things settle, so the first Ctrl+P is instant (git lists fast)
   if (S.git.repo) setTimeout(() => { if (!S.files) loadFiles().then(() => findFiles("", 0)); }, 1500);
 })();

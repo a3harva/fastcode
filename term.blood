@@ -29,6 +29,8 @@ pub struct TermConfig {
     /// Extra environment for every shell: where the config folder, the guide and this binary
     /// are, so an AI agent in the terminal can customise fastcode (see customize.blood).
     env: Vec<(str, str)> = []
+    /// tmux's global flags for the server agent terminals attach to (see `tmux_prefix`).
+    tmux: Vec<str> = []
 }
 
 priv const LISTEN_TOKEN: u64 = 0
@@ -68,6 +70,8 @@ priv struct Sess {
     regw: bool = false
     exited: bool = false
     dead: bool = false
+    /// An agent terminal (a tmux client): it ends when its page goes away.
+    tmux: bool = false
 }
 
 /// A parsed WebSocket upgrade request.
@@ -80,6 +84,8 @@ pub struct Upgrade {
     cols: u16 = 80
     rows: u16 = 24
     quit: bool = false
+    /// `tmux=<session>`: attach to that tmux session instead of starting a shell.
+    tmux: str = ""
 }
 
 /// Parses the request head `head` (up to, not including, the blank line).
@@ -107,6 +113,7 @@ pub fn parse_upgrade(head: str) -> Upgrade {
                         "sid" => u.sid = std.num.parse_u64(p.value) ?? 0
                         "cols" => u.cols = clamp_dim(std.num.parse_u64(p.value) ?? 80)
                         "rows" => u.rows = clamp_dim(std.num.parse_u64(p.value) ?? 24)
+                        "tmux" => u.tmux = p.value
                         _ => {}
                     }
                 }
@@ -191,10 +198,41 @@ priv fn interest(read: bool, write: bool) -> std.sys.Interest {
     else { std.sys.Interest.of(.Readable) }
 }
 
+// ---------- agent terminals ----------
+
+/// `tmux attach` for an agent terminal. fastcode attaches straight to the agent's session (no
+/// extra session, so nothing can leak and the status bar is the user's own), with the client
+/// flag `ignore-size`: while the user's own terminal is attached, it alone decides the window
+/// size and fastcode shows the window at that size; with no other client attached, tmux sizes
+/// the window to fastcode. Detaching (closing the view) leaves the agent running.
+pub fn tmux_attach_args(prefix: [str], session: str) -> Vec<str> {
+    let a: Vec<str> = []
+    for p in prefix { a.push(p.clone()) }
+    for w in ["attach-session", "-f", "ignore-size", "-t"] { a.push(w.clone()) }
+    a.push("=$session")
+    a
+}
+
+/// Whether `tmux list-sessions` lists exactly this session.
+priv fn tmux_session_exists(prefix: [str], session: str) -> bool needs { std.sys.Process } {
+    let argv: Vec<str> = ["tmux"]
+    for p in prefix { argv.push(p.clone()) }
+    argv.push("list-sessions")
+    argv.push("-F")
+    argv.push("#{session_name}")
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 5 * 1000 * 1000 * 1000
+    let out = std.sys.Process.run(cmd) catch { _ => return false }
+    for line in out.stdout.lines() { if line == session { return true } }
+    false
+}
+
 // ---------- the loop ----------
 
 /// Runs the terminal server until the process exits. Returns only if the poller fails.
-pub fn term_serve(cfg: TermConfig) -> u8 needs { std.sys.Poll, std.sys.Net, std.os.Libc, pty.PtySys } {
+pub fn term_serve(cfg: TermConfig) -> u8 needs { std.sys.Poll, std.sys.Net, std.os.Libc, pty.PtySys, std.sys.Process } {
     let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return 1 }
     std.sys.Poll.register(mut poll, cfg.listener, std.sys.Token { raw: LISTEN_TOKEN }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return 2 }
     let conns: Vec<Conn> = []
@@ -274,7 +312,7 @@ priv fn text_frame(mut c: Conn, msg: str) {
 }
 
 /// Reads what the socket has, then either completes the upgrade or handles whole frames.
-priv fn conn_readable(mut c: Conn, cfg: TermConfig, mut poll: std.sys.Poller, mut sess: Vec<Sess>, mut ptys: Vec<pty.Pty>, mut next_id: u64) needs { std.os.Libc, std.sys.Poll, pty.PtySys } {
+priv fn conn_readable(mut c: Conn, cfg: TermConfig, mut poll: std.sys.Poller, mut sess: Vec<Sess>, mut ptys: Vec<pty.Pty>, mut next_id: u64) needs { std.os.Libc, std.sys.Poll, pty.PtySys, std.sys.Process } {
     loop {
         match fd_read(c.fd, mut c.rx, READ_CHUNK) {
             .Ok(0) => { c.dead = true; return }
@@ -303,8 +341,8 @@ priv fn conn_readable(mut c: Conn, cfg: TermConfig, mut poll: std.sys.Poller, mu
         let accept = http.websocket_accept_key(u.key)
         c.tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
         c.upgraded = true
-        // reattach, or start a shell
-        if u.sid > 0 && find_sess(sess, u.sid) is .Some(si) && !sess[si].dead {
+        // reattach, or start a shell (agent terminals always start a fresh tmux client)
+        if u.tmux.is_empty() && u.sid > 0 && find_sess(sess, u.sid) is .Some(si) && !sess[si].dead {
             c.sess = u.sid
             let _ = si
         } else if sess.len() >= MAX_SESSIONS {
@@ -314,6 +352,32 @@ priv fn conn_readable(mut c: Conn, cfg: TermConfig, mut poll: std.sys.Poller, mu
         } else {
             let id = next_id
             next_id += 1
+            if !u.tmux.is_empty() {
+                // Only a real, existing session name: never a command from the URL.
+                if !valid_session_name(u.tmux) || !tmux_session_exists(cfg.tmux, u.tmux) {
+                    http.ws_encode_frame_into(mut c.tx, true, 2u8, "\r\nfastcode: no tmux session ${u.tmux}\r\n", .None)
+                    text_frame(mut c, "x-1")
+                    c.closing = true
+                    return
+                }
+                let vars: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")]
+                let env = pty.EnvPolicy.Overlay { set: vars, unset: ["TMUX", "TMUX_PANE"] }
+                let opts = pty.SpawnOptions { cwd: cfg.root.clone(), env, size: pty.WinSize.new(u.rows, u.cols) }
+                let p = pty.Pty.spawn("tmux", tmux_attach_args(cfg.tmux, u.tmux), opts) catch {
+                    std.sys.IoError { kind, .. } => {
+                        http.ws_encode_frame_into(mut c.tx, true, 2u8, "\r\nfastcode: cannot start tmux: $kind\r\n", .None)
+                        text_frame(mut c, "x-1")
+                        c.closing = true
+                        return
+                    }
+                }
+                let fd = p.wait_handle().as_raw_fd() ?? -1i32
+                let _ = try std.os.fcntl_nonblocking(fd, true)
+                std.Vec.push_linear<pty.Pty>(mut ptys, move p)
+                sess.push(Sess { id, fd, scroll: std.bytes.Bytes.new(), inq: std.bytes.Bytes.new(), tmux: true })
+                c.sess = id
+                return conn_frames(mut c, mut poll, mut sess, mut ptys)
+            }
             let vars: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "fastcode")]
             for kv in cfg.env { vars.push(kv.clone()) }
             let env = pty.EnvPolicy.Overlay { set: vars, unset: [] }
@@ -334,7 +398,11 @@ priv fn conn_readable(mut c: Conn, cfg: TermConfig, mut poll: std.sys.Poller, mu
             c.sess = id
         }
     }
-    // frames
+    conn_frames(mut c, mut poll, mut sess, mut ptys)
+}
+
+/// Handles the whole WebSocket frames read so far.
+priv fn conn_frames(mut c: Conn, mut poll: std.sys.Poller, mut sess: Vec<Sess>, mut ptys: Vec<pty.Pty>) needs { std.os.Libc, std.sys.Poll, pty.PtySys } {
     loop {
         match http.ws_decode_frame(c.rx.view_of(), MAX_FRAME) {
             .Incomplete => break
@@ -526,8 +594,12 @@ priv fn sweep(mut conns: Vec<Conn>, mut sess: Vec<Sess>, mut ptys: Vec<pty.Pty>,
         let c = conns.swap_remove(j) catch { std.NotFound => break }
         let _ = try std.sys.Poll.deregister(mut poll, c.fd)
         fd_close(c.fd)
-        // the shell keeps running, detached, until the page reattaches or kills it
-        if c.sess != 0 && find_sess(sess, c.sess) is .Some(si) && sess[si].conn == c.id {
+        // the shell keeps running, detached, until the page reattaches or kills it; an agent
+        // terminal's tmux client is hung up (it only detaches: the agent keeps running)
+        if c.sess != 0 && find_sess(sess, c.sess) is .Some(si) && sess[si].conn == c.id && sess[si].tmux {
+            sess[si].conn = 0
+            let _ = try pty.Pty.signal(mut ptys[si], pty.Signal.Hangup)
+        } else if c.sess != 0 && find_sess(sess, c.sess) is .Some(si) && sess[si].conn == c.id {
             sess[si].conn = 0
             sess[si].unacked = 0
             if sess[si].paused { sess[si].paused = false; sess_interest(mut sess[si], mut poll) }

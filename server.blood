@@ -73,7 +73,7 @@ priv struct Query {
 /// The largest file opened as text; bigger files are shown as binary.
 const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024
 
-pub layer App.Editor(move root: str, move token: str, term_port: u16, move config: str): http.App needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+pub layer App.Editor(move root: str, move token: str, term_port: u16, move config: str, move tmux: Vec<str>): http.App needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
     // one language server per language: Python, and TypeScript (which also serves JavaScript)
     let py_hub: std.sync.Shared<std.sync.Mutex<LspHub>> = std.sync.Shared.new_mutex<LspHub>(LspHub.new())
     defer lsp_release(move py_hub)
@@ -110,6 +110,9 @@ pub layer App.Editor(move root: str, move token: str, term_port: u16, move confi
         b.add(.Get, "/term.js", 26)?
         b.add(.Get, "/api/customize", 27)?
         b.add(.Post, "/api/theme", 28)?
+        b.add(.Get, "/api/agents", 29)?
+        b.add(.Post, "/api/agents/hide", 30)?
+        b.add(.Post, "/api/agents/kill", 31)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -140,7 +143,7 @@ pub layer App.Editor(move root: str, move token: str, term_port: u16, move confi
             return lsp_route(req, root, token, "python", py_hub)
         }
         try {
-            route(req, root, token, term_port, config)?
+            route(req, root, token, term_port, config, tmux)?
         } catch {
             BadPath { path } => error_json(400, "bad_path", "not inside the served folder: $path")
             Forbidden {} => error_json(403, "forbidden", "missing or wrong session token")
@@ -185,7 +188,7 @@ priv fn io_status(kind: std.sys.IoKind) -> u16 {
     if kind is .NotFound { 404 } else { 500 }
 }
 
-priv fn route(req: http.Request, root: str, token: str, term_port: u16, config: str) -> http.Response
+priv fn route(req: http.Request, root: str, token: str, term_port: u16, config: str, tmux: [str]) -> http.Response
     needs { std.sys.Fs, std.sys.Process }
     fails { BadPath, Forbidden, Conflict, PrError, std.sys.IoError, std.Malformed } {
     let q = parse_query(req.query())
@@ -214,6 +217,9 @@ priv fn route(req: http.Request, root: str, token: str, term_port: u16, config: 
         23 => http.Response.json(200, external_file(q.path)?)
         27 => http.Response.json(200, load_config(config, ui_html())).with_header("Cache-Control", "no-store")
         28 => http.Response.json(200, select_theme(config, q.q)?)
+        29 => http.Response.json(200, list_agents(root, config, tmux)).with_header("Cache-Control", "no-store")
+        30 => http.Response.json(200, set_hidden(root, config, tmux, q.q, q.mode != "show")?)
+        31 => http.Response.json(200, kill_agent(root, config, tmux, q.q))
         _ => http.Response.text(404, "not found\n")
     }
 }

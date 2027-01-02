@@ -1,0 +1,572 @@
+namespace fastcode
+
+// The Agents view: AI coding agents (pi, Claude Code, Codex, aider, ...) running in tmux panes
+// whose folder is this project or one of its git worktrees.
+//
+// One poll (`GET /api/agents`, every ~2 s while the view is open) runs two small shell scripts:
+//   1. a snapshot: the time, `git worktree list --porcelain`, `tmux list-panes -a`,
+//      `tmux list-clients` and `ps` (the process tree, to find the agent behind each pane);
+//   2. for the agent panes only: `tmux capture-pane` (status and last line) and, per worktree,
+//      how many commits its branch is ahead of `main`.
+// Everything that reads that output is a pure function below, unit-tested in agents_tests.blood.
+//
+// tmux is reached through `tmux_prefix`: `$FASTCODE_TMUX_SOCKET` (a `-L` name, or a `-S` path
+// when it contains `/`), else the server in `$TMUX` when fastcode runs inside tmux, else tmux's
+// default. Tests use a private socket, so they never touch the user's tmux server.
+
+/// Programs that are AI coding agents.
+pub fn agent_tools() -> Vec<str> { ["pi", "claude", "codex", "aider", "opencode", "gemini"] }
+
+/// Names of the tmux sessions fastcode itself might create; never shown as agents.
+pub const VIEW_PREFIX: str = "fc-view-"
+
+/// One git worktree of the project's repository.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Worktree {
+    path: str
+    branch: str = ""
+}
+
+/// One tmux pane, from `tmux list-panes -a -F PANE_FORMAT`.
+@derive(std.Eq, std.Show)
+pub struct PaneInfo {
+    session: str
+    created: u64 = 0
+    pane: str
+    pid: u64 = 0
+    command: str = ""
+    path: str = ""
+    activity: u64 = 0
+    name: str = ""
+    dead: bool = false
+    window: str = ""
+}
+
+/// One process, from `ps -e -o pid= -o ppid= -o args=`.
+@derive(std.Eq, std.Show)
+pub struct Proc {
+    pid: u64
+    ppid: u64
+    args: str
+}
+
+/// One attached tmux client, from `tmux list-clients -F CLIENT_FORMAT`.
+@derive(std.Eq, std.Show)
+pub struct ClientInfo {
+    session: str
+    width: u64 = 0
+    height: u64 = 0
+    ignore_size: bool = false
+    activity: u64 = 0
+}
+
+/// One agent, as the page gets it.
+@derive(std.Json)
+pub struct Agent {
+    /// `session@created`: what the eye (mark completed) remembers, so a new session with the
+    /// same name shows up again.
+    key: str
+    session: str
+    /// `@fastcode_name` if the session sets it, else the session name.
+    name: str
+    created: u64
+    pane: str
+    window: str
+    pid: u64
+    tool: str
+    /// `working`, `waiting` or `exited`.
+    status: str
+    /// Unix time of the window's last output.
+    activity: u64
+    last: str
+    path: str
+    worktree: str
+    /// Whether the worktree is the repository's main checkout.
+    main_checkout: bool
+    branch: str
+    /// Commits the worktree's HEAD has that the base branch has not (0 when unknown).
+    ahead: u64
+    hidden: bool
+    /// Size of the user's own most recent tmux client on this session (0 when none): the agent
+    /// terminal takes exactly this size, so it looks as it does in the user's terminal.
+    cw: u64
+    ch: u64
+}
+
+@derive(std.Json)
+pub struct AgentList {
+    project: str
+    root: str
+    now: u64
+    /// The branch `ahead` counts against (`main`, else `master`, else empty).
+    base: str
+    agents: Vec<Agent>
+    error: str
+}
+
+/// `~/.config/fastcode/agents.json`.
+@derive(std.Json)
+pub struct AgentPrefs {
+    hidden: Vec<str> = []
+}
+
+pub const PANE_FORMAT: str = "#{session_name}\t#{session_created}\t#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}\t#{window_activity}\t#{@fastcode_name}\t#{pane_dead}\t#{window_index}"
+pub const CLIENT_FORMAT: str = "#{session_name}\t#{client_width}\t#{client_height}\t#{client_flags}\t#{client_activity}"
+
+// ---------- pure parsing ----------
+
+/// tmux's global flags for the server fastcode talks to.
+pub fn tmux_prefix(move socket: Option<str>, move tmux_env: Option<str>) -> Vec<str> {
+    if socket is .Some(s) && !s.is_empty() {
+        return if s.contains("/") { ["-S", s.clone()] } else { ["-L", s.clone()] }
+    }
+    if tmux_env is .Some(t) && !t.is_empty() {
+        let comma = t.find(",") ?? t.len()
+        let path: view str = t[0..comma]
+        if !path.is_empty() { return ["-S", path.to_owned()] }
+    }
+    []
+}
+
+/// Session names the Agents view may open or kill: letters, digits, `-` and `_` (tmux itself
+/// turns `.` and `:` into `_`), not starting with `-`, at most 100 bytes.
+pub fn valid_session_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 100 || s.byte(0) == '-' { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Reads `git worktree list --porcelain`. Bare entries are skipped.
+pub fn parse_worktrees(text: str) -> Vec<Worktree> {
+    let out: Vec<Worktree> = []
+    let cur: Option<Worktree> = .None
+    let bare = false
+    for line in text.lines() {
+        if line.starts_with("worktree ") {
+            if cur is .Some(w) && !bare { out.push(w.clone()) }
+            let p: view str = line[9..]
+            cur = .Some(Worktree { path: p.to_owned() })
+            bare = false
+        } else if line.starts_with("branch ") {
+            let b: view str = line[7..]
+            let name = b.to_owned()
+            if name.starts_with("refs/heads/") { let s: view str = name[11..]; name = s.to_owned() }
+            if cur is .Some(w) { cur = .Some(Worktree { path: w.path.clone(), branch: name }) }
+        } else if line == "bare" {
+            bare = true
+        }
+    }
+    if cur is .Some(w) && !bare { out.push(w.clone()) }
+    out
+}
+
+priv fn num(s: str) -> u64 { std.num.parse_u64(s.trim()) ?? 0 }
+
+/// Reads `tmux list-panes -a -F PANE_FORMAT`.
+pub fn parse_panes(text: str) -> Vec<PaneInfo> {
+    let out: Vec<PaneInfo> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 10 { continue }
+        out.push(PaneInfo {
+            session: f[0].clone(), created: num(f[1]), pane: f[2].clone(), pid: num(f[3]), command: f[4].clone(),
+            path: f[5].clone(), activity: num(f[6]), name: f[7].clone(), dead: f[8] == "1", window: f[9].clone(),
+        })
+    }
+    out
+}
+
+/// Reads `tmux list-clients -F CLIENT_FORMAT`.
+pub fn parse_clients(text: str) -> Vec<ClientInfo> {
+    let out: Vec<ClientInfo> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 5 { continue }
+        out.push(ClientInfo { session: f[0].clone(), width: num(f[1]), height: num(f[2]), ignore_size: f[3].contains("ignore-size"), activity: num(f[4]) })
+    }
+    out
+}
+
+/// Reads `ps -e -o pid= -o ppid= -o args=`.
+pub fn parse_ps(text: str) -> Vec<Proc> {
+    let out: Vec<Proc> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        let sp = line.find(" ") ?? continue
+        let pid = std.num.parse_u64(line[0..sp]) ?? continue
+        let rest = line[sp + 1..].trim()
+        let sp2 = rest.find(" ") ?? rest.len()
+        let ppid = std.num.parse_u64(rest[0..sp2]) ?? continue
+        let args = if sp2 < rest.len() { rest[sp2 + 1..].trim() } else { "" }
+        out.push(Proc { pid, ppid, args })
+    }
+    out
+}
+
+priv fn base_of(p: str) -> str {
+    let i = p.rfind("/") ?? return p.clone()
+    let t: view str = p[i + 1..]
+    t.to_owned()
+}
+
+priv fn strip_suffix(s: str, suf: str) -> str {
+    if s.ends_with(suf) && s.len() > suf.len() { let v: view str = s[0..s.len() - suf.len()]; return v.to_owned() }
+    s.clone()
+}
+
+priv fn is_agent_name(n: str) -> bool { agent_tools().contains(n) }
+
+/// The agent a process is, from its command line, or "" if it is not one: the program itself
+/// (`pi`, `/usr/local/bin/claude`) or the script an interpreter runs (`node .../bin/codex`,
+/// `python -m aider`).
+pub fn tool_of(args: str) -> str {
+    let words: Vec<str> = []
+    for w in args.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    if words.is_empty() { return "" }
+    let a0 = base_of(words[0])
+    if a0.starts_with("-") { let v: view str = a0[1..]; a0 = v.to_owned() }
+    if is_agent_name(a0) { return a0 }
+    let interp = a0.starts_with("node") || a0 == "bun" || a0 == "deno" || a0.starts_with("python")
+    if !interp { return "" }
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if w == "-m" && i < words.len() { let m = words[i].clone(); return if is_agent_name(m) { m } else { "" } }
+        if w.starts_with("-") { continue }
+        if w.contains("@anthropic-ai/claude-code") { return "claude" }
+        if w.contains("@openai/codex") { return "codex" }
+        if w.contains("@google/gemini-cli") { return "gemini" }
+        let b = base_of(w)
+        for suf in [".js", ".mjs", ".cjs", ".py"] { b = strip_suffix(b, suf) }
+        return if is_agent_name(b) { b } else { "" }
+    }
+    ""
+}
+
+/// The agent running in a pane: its foreground command when that is an agent, else the nearest
+/// agent in the pane's process tree (so a shell's child counts, and pi's own helper processes
+/// don't hide pi).
+pub fn detect_tool(pane_pid: u64, command: str, procs: [Proc]) -> str {
+    if is_agent_name(command) { return command.clone() }
+    let level: Vec<u64> = [pane_pid]
+    let depth: u64 = 0
+    while depth < 6 && !level.is_empty() {
+        for p in procs {
+            if level.contains(p.pid) {
+                let t = tool_of(p.args)
+                if !t.is_empty() { return t }
+            }
+        }
+        let next: Vec<u64> = []
+        for p in procs { if level.contains(p.ppid) && p.pid != p.ppid { next.push(p.pid) } }
+        level = next
+        depth += 1
+    }
+    ""
+}
+
+/// Which worktree a pane's folder is in (the deepest one that contains it), if any.
+pub fn match_worktree(path: str, worktrees: [Worktree]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_len: u64 = 0
+    for i in 0..worktrees.len() {
+        let w = worktrees[i].path.clone()
+        if w.is_empty() { continue }
+        let inside = path == w || path.starts_with(if w.ends_with("/") { w.clone() } else { "$w/" })
+        if inside && (best is .None || w.len() > best_len) { best = .Some(i); best_len = w.len() }
+    }
+    best
+}
+
+// ---------- reading a pane's screen ----------
+
+/// Whether the line starts with a box-drawing or block character (UI chrome: rules, input boxes).
+priv fn is_chrome(line: str) -> bool {
+    let t = line.trim()
+    if t.len() < 3 { return false }
+    let b0 = t.byte(0)
+    let b1 = t.byte(1)
+    b0 == 0xE2u8 && (b1 == 0x94u8 || b1 == 0x95u8 || b1 == 0x96u8)
+}
+
+priv fn has_braille(s: str) -> bool {
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        if s.byte(i) == 0xE2u8 && s.byte(i + 1) >= 0xA0u8 && s.byte(i + 1) <= 0xA3u8 { return true }
+        i += 1
+    }
+    false
+}
+
+/// A line that says the agent is busy: pi's `⠴ Working`, Claude's and Codex's `esc to interrupt`.
+pub fn is_busy_line(line: str) -> bool {
+    let low = std.text.ascii_lower_str(line)
+    if low.contains("esc to interrupt") { return true }
+    line.contains("Working") && (has_braille(line) || line.contains("─") || line.contains("Working..") || line.contains("Working…"))
+}
+
+priv fn is_prompt_line(t: str) -> bool {
+    if t.is_empty() { return true }
+    for p in ["❯", ">", "$", "%", "#", "›", "> ", "❯ "] { if t == p { return true } }
+    t.starts_with("? for shortcuts") || t.starts_with("Elapsed ")
+}
+
+/// The screen's last ~`tail` lines.
+priv fn tail_lines(text: str, tail: u64) -> Vec<str> {
+    let all = text.lines()
+    let n = all.len()
+    while n > 0 && all[n - 1].trim().is_empty() { n -= 1 }
+    let start = if n > tail { n - tail } else { 0 }
+    all.slice(start, n)
+}
+
+/// Whether the agent shows a busy marker in the bottom part of its screen.
+pub fn screen_busy(text: str) -> bool {
+    for l in tail_lines(text, 15) { if is_busy_line(l) { return true } }
+    false
+}
+
+/// `working` (a busy marker, or output in the last 3 seconds) or `waiting` (quiet).
+pub fn agent_status(screen: str, quiet_secs: u64, dead: bool) -> str {
+    if dead { return "exited" }
+    if screen_busy(screen) || quiet_secs < 3 { return "working" }
+    "waiting"
+}
+
+/// The last meaningful line on the screen: above the agent's input box and status rows, without
+/// prompts, rules or spinners.
+pub fn last_line(screen: str) -> str {
+    let lines = tail_lines(screen, 40)
+    let n = lines.len()
+    // the bottom block (input box, status line) starts at the highest chrome line near the bottom
+    let cut = n
+    let i = n
+    while i > 0 && n - i < 12 {
+        i -= 1
+        if is_chrome(lines[i]) || is_busy_line(lines[i]) { cut = i }
+    }
+    let j = cut
+    while j > 0 {
+        j -= 1
+        let t = lines[j].trim()
+        if is_chrome(t) || is_busy_line(t) || is_prompt_line(t) { continue }
+        if t.len() <= 160 { return t }
+        let end = t.floor_char_boundary(157)
+        let v: view str = t[0..end]
+        let s = v.to_owned()
+        s.push("…")
+        return s
+    }
+    ""
+}
+
+/// The size of the most recently used client on `session` that is not fastcode's own
+/// (fastcode attaches with `ignore-size`), or (0, 0).
+pub fn user_client_size(session: str, clients: [ClientInfo]) -> (u64, u64) {
+    let best: (u64, u64) = (0, 0)
+    let at: u64 = 0
+    let found = false
+    for c in clients {
+        if c.session != session || c.ignore_size { continue }
+        if !found || c.activity >= at { best = (c.width, c.height); at = c.activity; found = true }
+    }
+    best
+}
+
+/// Splits the snapshot script's output into its sections.
+pub fn split_sections(text: str) -> Vec<str> { text.split("\n--fc-section--\n") }
+
+/// Builds the agent list from the snapshot (pure: `captures` maps pane id to its screen text and
+/// `ahead` maps a worktree path to its commit count).
+pub fn build_agents(root: str, now: u64, worktrees: [Worktree], panes: [PaneInfo], clients: [ClientInfo], procs: [Proc], hidden: Vec<str>) -> Vec<Agent> {
+    let out: Vec<Agent> = []
+    for p in panes {
+        if p.session.starts_with(VIEW_PREFIX) { continue }
+        let wi = match_worktree(p.path, worktrees) ?? continue
+        let tool = detect_tool(p.pid, p.command, procs)
+        if tool.is_empty() { continue }
+        let key = "${p.session}@${p.created}"
+        let (cw, ch) = user_client_size(p.session, clients)
+        let w = worktrees[wi].clone()
+        out.push(Agent {
+            key: key.clone(), session: p.session.clone(), name: if p.name.is_empty() { p.session.clone() } else { p.name.clone() },
+            created: p.created, pane: p.pane.clone(), window: p.window.clone(), pid: p.pid, tool,
+            status: if p.dead { "exited" } else { "waiting" }, activity: p.activity, last: "", path: p.path.clone(),
+            worktree: w.path.clone(), main_checkout: wi == 0, branch: w.branch.clone(), ahead: 0,
+            hidden: hidden.contains(key), cw, ch,
+        })
+    }
+    let _ = now
+    out
+}
+
+/// Reads the second script's output: `pane\0screen` records and `ahead\0path\0count` records,
+/// separated by `\x1e`.
+pub fn apply_details(mut agents: Vec<Agent>, now: u64, text: str) {
+    for rec in text.split("\u{1e}") {
+        let parts = rec.split("\0")
+        if parts.len() == 2 {
+            let pane = parts[0].trim()
+            for i in 0..agents.len() {
+                if agents[i].pane == pane {
+                    let quiet = if now > agents[i].activity { now - agents[i].activity } else { 0 }
+                    agents[i].last = last_line(parts[1])
+                    agents[i].status = agent_status(parts[1], quiet, agents[i].status == "exited")
+                }
+            }
+        } else if parts.len() == 3 && parts[0].trim() == "ahead" {
+            let n = num(parts[2])
+            for i in 0..agents.len() { if agents[i].worktree == parts[1] { agents[i].ahead = n } }
+        }
+    }
+}
+
+/// Orders cards: waiting for the user first, then working, then exited; newest output first.
+pub fn sort_agents(mut agents: Vec<Agent>) {
+    agents.sort_by { a, b => agent_order(a, b) }
+}
+
+priv fn rank(s: str) -> u64 { match s { "waiting" => 0, "working" => 1, _ => 2 } }
+
+priv fn agent_order(a: Agent, b: Agent) -> Ordering {
+    let ra = rank(a.status)
+    let rb = rank(b.status)
+    if ra != rb { return ra.cmp(rb) }
+    if a.activity != b.activity { return b.activity.cmp(a.activity) }
+    a.key.cmp(b.key)
+}
+
+// ---------- running it ----------
+
+priv const SNAPSHOT: str = r#"
+F="$1"; V="$2"; root="$3"; pf="$4"; cf="$5"
+tm() { if [ -n "$F" ]; then tmux "$F" "$V" "$@"; else tmux "$@"; fi; }
+date +%s
+printf '\n--fc-section--\n'
+git -C "$root" worktree list --porcelain 2>/dev/null
+printf '\n--fc-section--\n'
+tm list-panes -a -F "$pf" 2>/dev/null
+printf '\n--fc-section--\n'
+tm list-clients -F "$cf" 2>/dev/null
+printf '\n--fc-section--\n'
+ps -e -o pid= -o ppid= -o args= 2>/dev/null
+printf '\n--fc-section--\n'
+if git -C "$root" rev-parse -q --verify refs/heads/main >/dev/null 2>&1; then echo main
+elif git -C "$root" rev-parse -q --verify refs/heads/master >/dev/null 2>&1; then echo master; fi
+"#
+
+priv const DETAILS: str = r#"
+F="$1"; V="$2"; base="$3"; shift 3
+tm() { if [ -n "$F" ]; then tmux "$F" "$V" "$@"; else tmux "$@"; fi; }
+while [ $# -gt 1 ]; do
+  k="$1"; v="$2"; shift 2
+  if [ "$k" = pane ]; then
+    printf '%s\0' "$v"; tm capture-pane -p -J -t "$v" -S -40 2>/dev/null | tr -d '\036\000'; printf '\036'
+  elif [ -n "$base" ]; then
+    printf 'ahead\0%s\0' "$v"; git -C "$v" rev-list --count "$base..HEAD" 2>/dev/null; printf '\036'
+  fi
+done
+"#
+
+priv fn run_script(script: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let argv: Vec<str> = ["sh", "-c", script.clone(), "sh"]
+    for a in args { argv.push(a.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 10 * 1000 * 1000 * 1000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => return output.stdout.clone()
+        _ => return ""
+    }
+    out.stdout.clone()
+}
+
+priv fn prefix_args(prefix: [str]) -> Vec<str> {
+    if prefix.len() == 2 { [prefix[0].clone(), prefix[1].clone()] } else { ["", ""] }
+}
+
+/// Reads `agents.json`; a missing or broken file means nothing is hidden.
+pub fn load_prefs(dir: str) -> AgentPrefs needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(std.path.join(dir, "agents.json"), 1024 * 1024) catch { std.sys.IoError { .. } => return AgentPrefs {} }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    std.json.decode<AgentPrefs>(text) catch { std.json.Bad { .. } => AgentPrefs {} }
+}
+
+/// Every agent in the project's folder and its worktrees, with status and details.
+pub fn list_agents(root: str, config: str, prefix: [str]) -> AgentList needs { std.sys.Process, std.sys.Fs } {
+    let args = prefix_args(prefix)
+    args.push(root.clone())
+    args.push(PANE_FORMAT.clone())
+    args.push(CLIENT_FORMAT.clone())
+    let snap = run_script(SNAPSHOT, args)
+    let sec = split_sections(snap)
+    let project = base_of(root)
+    if sec.len() < 6 { return AgentList { project, root: root.clone(), now: 0, base: "", agents: [], error: "could not run tmux" } }
+    let now = num(sec[0])
+    let worktrees = parse_worktrees(sec[1])
+    if worktrees.is_empty() { worktrees.push(Worktree { path: root.clone() }) }
+    let base = sec[5].trim()
+    let prefs = load_prefs(config)
+    let agents = build_agents(root, now, worktrees, parse_panes(sec[2]), parse_clients(sec[3]), parse_ps(sec[4]), prefs.hidden)
+    if !agents.is_empty() {
+        let dargs = prefix_args(prefix)
+        dargs.push(base.clone())
+        let seen: Vec<str> = []
+        for a in agents {
+            dargs.push("pane")
+            dargs.push(a.pane.clone())
+            if !seen.contains(a.worktree) { seen.push(a.worktree.clone()) }
+        }
+        for w in seen { dargs.push("wt"); dargs.push(w.clone()) }
+        apply_details(mut agents, now, run_script(DETAILS, dargs))
+    }
+    sort_agents(mut agents)
+    AgentList { project, root: root.clone(), now, base, agents, error: "" }
+}
+
+@derive(std.Json)
+pub struct AgentDone { ok: bool, message: str = "" }
+
+/// The eye: marks an agent completed (`hide`) or brings it back. Only `agents.json` changes;
+/// tmux is not touched. Keys of sessions that no longer exist are dropped.
+pub fn set_hidden(root: str, config: str, prefix: [str], key: str, hide: bool) -> AgentDone needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let list = list_agents(root, config, prefix)
+    let live: Vec<str> = []
+    for a in list.agents { live.push(a.key.clone()) }
+    let prefs = load_prefs(config)
+    let next: Vec<str> = []
+    for k in prefs.hidden { if k != key && (live.contains(k) || !list.error.is_empty()) { next.push(k.clone()) } }
+    if hide { next.push(key.clone()) }
+    std.sys.Fs.make_dir_all(config)?
+    let text = std.json.format_pretty(std.json.encode(AgentPrefs { hidden: next })) ?? "{}"
+    text.push("\n")
+    std.sys.Fs.write_atomic(std.path.join(config, "agents.json"), std.bytes.of_str(text))?
+    AgentDone { ok: true }
+}
+
+/// The x: kills an agent's tmux session. Only sessions that are agents of this project can be
+/// killed. The worktree and branch stay.
+pub fn kill_agent(root: str, config: str, prefix: [str], session: str) -> AgentDone needs { std.sys.Process, std.sys.Fs } {
+    if !valid_session_name(session) { return AgentDone { ok: false, message: "bad session name" } }
+    let list = list_agents(root, config, prefix)
+    let known = false
+    for a in list.agents { if a.session == session { known = true } }
+    if !known { return AgentDone { ok: false, message: "no agent session \"$session\" in this project" } }
+    let argv: Vec<str> = ["tmux"]
+    for p in prefix { argv.push(p.clone()) }
+    argv.push("kill-session")
+    argv.push("-t")
+    argv.push("=$session")
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 10 * 1000 * 1000 * 1000
+    let _ = std.sys.Process.run(cmd) catch { _ => return AgentDone { ok: false, message: "tmux kill-session failed" } }
+    AgentDone { ok: true }
+}
