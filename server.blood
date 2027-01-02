@@ -114,7 +114,7 @@ priv struct Query {
 /// The largest file opened as text; bigger files are shown as binary.
 const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024
 
-pub layer App.Editor(move root: str, move token: str, term_port: u16): http.App needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+pub layer App.Editor(move root: str, move token: str, term_port: u16, move config: str): http.App needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
     let hub: std.sync.Shared<std.sync.Mutex<LspHub>> = std.sync.Shared.new_mutex<LspHub>(LspHub.new())
     defer lsp_release(move hub)
 
@@ -146,12 +146,19 @@ pub layer App.Editor(move root: str, move token: str, term_port: u16): http.App 
         b.add(.Get, "/editor.js", 24)?
         b.add(.Post, "/api/delete", 25)?
         b.add(.Get, "/term.js", 26)?
+        b.add(.Get, "/api/customize", 27)?
+        b.add(.Post, "/api/theme", 28)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }
         if req.route_id == 0 {
-            return http.Response.text(200, ui_html())
+            // The user's themes and settings go into the page itself, so it draws in the
+            // chosen theme straight away.
+            let page = ui_html()
+            let head = config_head(load_config(config, page))
+            head.push("</head>")
+            return http.Response.text(200, page.replace("</head>", head))
                 .with_content_type("text/html; charset=utf-8")
                 .with_header("Cache-Control", "no-store")
         }
@@ -169,7 +176,7 @@ pub layer App.Editor(move root: str, move token: str, term_port: u16): http.App 
             return lsp_route(req, root, token, hub)
         }
         try {
-            route(req, root, token, term_port)?
+            route(req, root, token, term_port, config)?
         } catch {
             BadPath { path } => error_json(400, "bad_path", "not inside the served folder: $path")
             Forbidden {} => error_json(403, "forbidden", "missing or wrong session token")
@@ -214,7 +221,7 @@ priv fn io_status(kind: std.sys.IoKind) -> u16 {
     if kind is .NotFound { 404 } else { 500 }
 }
 
-priv fn route(req: http.Request, root: str, token: str, term_port: u16) -> http.Response
+priv fn route(req: http.Request, root: str, token: str, term_port: u16, config: str) -> http.Response
     needs { std.sys.Fs, std.sys.Process }
     fails { BadPath, Forbidden, Conflict, PrError, std.sys.IoError, std.Malformed } {
     let q = parse_query(req.query())
@@ -241,6 +248,8 @@ priv fn route(req: http.Request, root: str, token: str, term_port: u16) -> http.
         21 => http.Response.json(200, format_python(root, q.python, q.path, req.body_bytes(), q.mode == "imports"))
         22 => http.Response.json(200, search_text(root, q.q))
         23 => http.Response.json(200, external_file(q.path)?)
+        27 => http.Response.json(200, load_config(config, ui_html())).with_header("Cache-Control", "no-store")
+        28 => http.Response.json(200, select_theme(config, q.q)?)
         _ => http.Response.text(404, "not found\n")
     }
 }

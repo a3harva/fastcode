@@ -26,6 +26,9 @@ pub struct TermConfig {
     root: str
     shell: str
     http_port: u16
+    /// Extra environment for every shell: where the config folder, the guide and this binary
+    /// are, so an AI agent in the terminal can customise fastcode (see customize.blood).
+    env: Vec<(str, str)> = []
 }
 
 priv const LISTEN_TOKEN: u64 = 0
@@ -311,7 +314,9 @@ priv fn conn_readable(mut c: Conn, cfg: TermConfig, mut poll: std.sys.Poller, mu
         } else {
             let id = next_id
             next_id += 1
-            let env = pty.EnvPolicy.Overlay { set: [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "fastcode")], unset: [] }
+            let vars: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "fastcode")]
+            for kv in cfg.env { vars.push(kv.clone()) }
+            let env = pty.EnvPolicy.Overlay { set: vars, unset: [] }
             let opts = pty.SpawnOptions { cwd: cfg.root.clone(), env, size: pty.WinSize.new(u.rows, u.cols) }
             let p = pty.Pty.spawn(cfg.shell, [], opts) catch {
                 std.sys.IoError { kind, .. } => {

@@ -20,8 +20,10 @@
   --na: var(--nf); --nt: var(--k); --nd: var(--k); --np: var(--fg); --o: var(--fg);
   --p: var(--dim); --cp: var(--k);
   --gi: var(--s); --gd: var(--err); --gi-bg: transparent; --gd-bg: transparent;
+  --shadow: 0 4px 16px rgba(0, 0, 0, 0.6);
 }
 :root[data-theme="github-dark"] {
+  --theme-name: "GitHub Dark";
   color-scheme: dark;
   --bg: #0d1117; --bg2: #010409; --bg3: #161b22; --bg4: #21262d;
   --fg: #e6edf3; --dim: #8b949e; --faint: #6e7681;
@@ -730,10 +732,53 @@ const S = {
   inlays: localStorage.getItem("fastcode.inlays") === "1",
   formatOnSave: localStorage.getItem("fastcode.fmtsave") === "1",
 };
-const THEMES = ["github-dark", "dark", "catppuccin-mocha", "light"];
-function setTheme(t) { document.documentElement.dataset.theme = t; localStorage.setItem("fastcode.theme", t); }
-setTheme(localStorage.getItem("fastcode.theme") || "github-dark");
-$("#btn-theme").onclick = () => { const i = THEMES.indexOf(document.documentElement.dataset.theme); setTheme(THEMES[(i + 1) % THEMES.length]); toast("Theme: " + document.documentElement.dataset.theme); };
+/* ---------- themes and user customisation (`fastcode guide`; customize.blood) ---------- */
+// Built-in themes are the CSS blocks at the top. User themes, fonts and custom.css come from the
+// config folder: the server puts them in the page (window.FC_CONFIG, <style id="fc-user-css">)
+// and the page polls /api/customize so edits there show up within 2 seconds. The selected theme
+// lives in settings.json ("theme"); the picker writes it there too (POST /api/theme).
+const CFG = { cfg: window.FC_CONFIG || null, version: "", shownErrors: "" };
+const FALLBACK_THEMES = [{ id: "github-dark", name: "GitHub Dark", kind: "dark", builtin: true }, { id: "dark", name: "Tokyo Night", kind: "dark", builtin: true }, { id: "catppuccin-mocha", name: "Catppuccin Mocha", kind: "dark", builtin: true }, { id: "light", name: "Paper", kind: "light", builtin: true }];
+function themeList() { return CFG.cfg && CFG.cfg.themes && CFG.cfg.themes.length ? CFG.cfg.themes : FALLBACK_THEMES; }
+function themeInfo(id) { return themeList().find(t => t.id === id); }
+function setTheme(t, remember = true) {
+  if (!themeInfo(t)) t = "github-dark";
+  document.documentElement.dataset.theme = t;
+  if (remember) localStorage.setItem("fastcode.theme", t);
+  try { for (const x of TERMS) x.h.setTheme(termTheme()); } catch (_) { /* terminals not set up yet */ }
+}
+function applyConfig(cfg) {
+  CFG.cfg = cfg; CFG.version = cfg.version;
+  let st = document.getElementById("fc-user-css");
+  if (!st) { st = document.createElement("style"); st.id = "fc-user-css"; document.head.appendChild(st); }
+  if (st.textContent !== cfg.css) st.textContent = cfg.css;
+  const theme = (cfg.settings && cfg.settings.theme) || localStorage.getItem("fastcode.theme") || "github-dark";
+  setTheme(theme);
+  const errs = (cfg.errors || []).join("\n");
+  if (errs && errs !== CFG.shownErrors) toast("fastcode config: " + cfg.errors[0] + (cfg.errors.length > 1 ? ` (+${cfg.errors.length - 1} more; run fastcode theme check)` : ""));
+  CFG.shownErrors = errs;
+}
+async function pollConfig() {
+  if (document.hidden) return;
+  try { const r = await fetch(api("/api/customize")); if (!r.ok) return; const cfg = await r.json(); if (cfg.version !== CFG.version) applyConfig(cfg); } catch (_) { /* server gone; try again later */ }
+}
+if (CFG.cfg) applyConfig(CFG.cfg); else setTheme(localStorage.getItem("fastcode.theme") || "github-dark");
+setInterval(pollConfig, 2000);
+document.addEventListener("visibilitychange", pollConfig);
+function themePicker() {
+  openPalette("custom");
+  $("#palette-input").placeholder = "Select a theme…";
+  const cur = document.documentElement.dataset.theme;
+  const items = themeList().map(t => ({ label: `${esc(t.name)} <span class="pk">${t.builtin ? t.kind : "yours"}</span>`, detail: t.id, text: `${t.name} ${t.id} ${t.kind}`, cur: t.id === cur, run: () => pickTheme(t) }));
+  items.push({ label: "Add or change themes…", detail: "fastcode guide", text: "add customize new theme guide", run: () => toast("Run `fastcode guide` in a terminal, or ask your AI agent to: it explains themes, fonts and custom CSS") });
+  setCustomItems(items);
+}
+async function pickTheme(t) {
+  setTheme(t.id); toast("Theme: " + t.name);
+  const r = await fetch(api("/api/theme", { q: t.id }), { method: "POST" }).catch(() => null);
+  if (!r || !r.ok) toast("Theme: " + t.name + " (could not save it to settings.json)");
+}
+$("#btn-theme").onclick = themePicker;
 if (localStorage.getItem("fastcode.wrap") === "1") document.body.classList.add("word-wrap");
 const sideW = localStorage.getItem("fastcode.sidew"); if (sideW) document.documentElement.style.setProperty("--side-w", sideW + "px");
 
@@ -2583,7 +2628,7 @@ async function symbolPalette(scope, inline) {
   }
   if (scope === "doc") {
     const syms = await documentSymbols(t);
-    setCustomItems(syms.map(s => ({ label: `<span style="padding-left:${s.depth * 14}px"></span><i class="si si-${s.kind}">${SYMBOL_ICON[s.kind] || "•"}</i>${esc(s.name)}`, detail: SYMBOL_KIND[s.kind] + (s.detail ? " · " + s.detail : ""), text: s.name, keepOrder: true, run: () => { pushNav(); gotoLine(t, s.line, s.col); } })));
+    setCustomItems(syms.map(s => ({ label: `<span style="padding-left:${s.depth * 14}px"></span><i class="si si-${s.kind}">${SYMBOL_ICON[s.kind] || "•"}</i>${esc(s.name)}`, detail: SYMBOL_KIND[s.kind] + (s.detail ? " · " + s.detail : ""), text: s.name, run: () => { pushNav(); gotoLine(t, s.line, s.col); } })));
     return;
   }
   const symQuery = async q => {
@@ -2645,13 +2690,15 @@ function loadTermJs() {
 }
 function termTheme() {
   const cs = getComputedStyle(document.documentElement), v = n => cs.getPropertyValue(n).trim();
-  const dark = cs.colorScheme !== "light";
+  const dark = cs.colorScheme !== "light", info = themeInfo(document.documentElement.dataset.theme), own = {};
+  for (const p of (info && info.terminal) || []) own[p.key] = p.value; // the theme's "terminal" colours, defaults filled in by the server
   return {
     background: v("--bg"), foreground: v("--fg"), cursor: v("--accent-fg") || v("--fg"), cursorAccent: v("--bg"), selectionBackground: dark ? "rgba(56,139,253,.35)" : "rgba(9,105,218,.2)",
     black: dark ? "#484f58" : "#24292f", red: dark ? "#ff7b72" : "#cf222e", green: dark ? "#3fb950" : "#116329", yellow: dark ? "#d29922" : "#4d2d00",
     blue: dark ? "#58a6ff" : "#0969da", magenta: dark ? "#bc8cff" : "#8250df", cyan: dark ? "#39c5cf" : "#1b7c83", white: dark ? "#b1bac4" : "#6e7781",
     brightBlack: dark ? "#6e7681" : "#57606a", brightRed: dark ? "#ffa198" : "#a40e26", brightGreen: dark ? "#56d364" : "#1a7f37", brightYellow: dark ? "#e3b341" : "#633c01",
     brightBlue: dark ? "#79c0ff" : "#218bff", brightMagenta: dark ? "#d2a8ff" : "#a475f9", brightCyan: dark ? "#56d4dd" : "#3192aa", brightWhite: dark ? "#f0f6fc" : "#8c959f",
+    ...own,
   };
 }
 function termUrl(sid, cols, rows) { return `ws://${location.hostname}:${S.termPort}/term?t=${TOKEN}&sid=${sid}&cols=${cols}&rows=${rows}`; }
