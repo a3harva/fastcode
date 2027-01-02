@@ -16,7 +16,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(fn, ms = 8000) { const t = Date.now(); while (Date.now() - t < ms) { if (await fn()) return true; await sleep(60); } return false; }
 const names = () => page.$$eval("#ag-cards .ag-card .nm", els => els.map(e => e.textContent));
 const card = name => page.locator("#ag-cards .ag-card", { has: page.locator(".nm", { hasText: new RegExp(`^${name}$`) }) });
-const cardStatus = name => card(name).getAttribute("class").then(c => (c.match(/working|waiting|exited/) || [""])[0]).catch(() => "");
+const cardStatus = name => card(name).getAttribute("class").then(c => (c.match(/working|done/) || [""])[0]).catch(() => "");
 // what the selected agent's xterm shows
 const screen = () => page.evaluate(() => { const x = AG.terms.get(AG.sel); if (!x) return ""; const t = x.h.term, bf = t.buffer.active; let s = ""; for (let i = 0; i < t.rows; i++) { const l = bf.getLine(bf.viewportY + i); s += (l ? l.translateToString(true) : "") + "\n"; } return s; });
 // fastcode's own tmux clients: `tmux -L <sock> attach-session ...` processes (the test's "user
@@ -35,7 +35,7 @@ await page.waitForFunction(() => S.root && S.termPort);
 /* the toggle */
 check("Agents button is in the view switch, after Code and PR", (await page.$$eval("#mode-switch button", bs => bs.map(x => x.dataset.mode).join(","))) === "code,pr,agents");
 await waitFor(async () => await page.$eval("#ag-badge", e => !e.hidden));
-check("the button shows a count badge", (await page.$eval("#ag-badge", e => e.textContent)) !== "");
+check("the button's badge counts working agents", (await page.$eval("#ag-badge", e => e.textContent)) !== "");
 await page.keyboard.press("Control+Shift+A");
 check("Ctrl+Shift+A opens the Agents view", await page.evaluate(() => S.mode === "agents" && document.body.classList.contains("agents")));
 check("the file tree is hidden", await page.$eval("#side", e => getComputedStyle(e).display === "none"));
@@ -54,7 +54,8 @@ check("main checkout chip", (await chips("ag-main")) === "project root | main", 
 check("worktree and branch chips with commits ahead of main", (await chips("ag-one")) === "⎇ one | feat/one +2", await chips("ag-one"));
 check("tool icons", (await card("ag-one").locator(".tl").getAttribute("title")) === "claude" && (await card("Docs writer").locator(".tl").getAttribute("title")) === "codex");
 check("a busy agent is working", await waitFor(async () => (await cardStatus("ag-one")) === "working"));
-check("a quiet agent at its prompt is waiting", await waitFor(async () => (await cardStatus("ag-main")) === "waiting"));
+check("a quiet agent at its prompt is done", await waitFor(async () => (await cardStatus("ag-main")) === "done"));
+check("only two states exist: working and done", (await page.$$eval("#ag-cards .ag-card", cs => cs.every(c => /\b(working|done)\b/.test(c.className)))));
 check("cards are in session creation order", JSON.stringify(await names()) === JSON.stringify(["ag-main", "ag-one", "Docs writer"]), await names());
 const order0 = JSON.stringify(await names());
 check("the card shows the pane's last line", (await card("ag-main").locator(".last").textContent()).includes("cwd "), await card("ag-main").locator(".last").textContent());
@@ -80,7 +81,7 @@ await waitFor(async () => (await fills()).cols > f.cols);
 await page.keyboard.type("work 3"); await page.keyboard.press("Enter");
 check("keystrokes reach the agent", await waitFor(async () => tm("capture-pane", "-p", "-t", "ag-main").includes("Working"), 5000));
 check("status turns to working", await waitFor(async () => (await cardStatus("ag-main")) === "working", 6000));
-check("…and back to waiting when it is done", await waitFor(async () => (await cardStatus("ag-main")) === "waiting", 12000));
+check("…and back to done when it is finished", await waitFor(async () => (await cardStatus("ag-main")) === "done", 12000));
 check("the order did not change with the status", JSON.stringify(await names()) === order0, await names());
 check("the terminal shows the agent's answer", (await screen()).includes("finished the task: work 3"));
 check("the card's last line follows", (await card("ag-main").locator(".last").textContent()).includes("Shall I continue"), await card("ag-main").locator(".last").textContent());
@@ -196,13 +197,32 @@ const probe2 = await page.evaluate(() => new Promise(res => {
 }));
 check("tmux=<bad name> is refused", probe2.includes("|x-1") && !existsSync("/tmp/fc-pwned"), probe2);
 
-/* exited */
+/* agents report their own state: fastcode agent working|done [note] */
+const type2 = (s, line) => { tm("send-keys", "-t", `=${s}:`, "-l", line); tm("send-keys", "-t", `=${s}:`, "Enter"); };
+const note = n => card(n).locator(".last.note").textContent().catch(() => "");
+const order1 = JSON.stringify(await names());
+type2("ag-two", "report working Writing the docs");
+check("`fastcode agent working NOTE` sets the pane options", await waitFor(async () => tm("show", "-p", "-t", "=ag-two:", "@fastcode_status").includes("working")), tm("show", "-p", "-t", "=ag-two:"));
+check("…and the quiet agent's card shows working with the note", await waitFor(async () => (await cardStatus("ag-two")) === "working" && (await note("ag-two")) === "Writing the docs", 6000), `${await cardStatus("ag-two")} ${await note("ag-two")}`);
+await sleep(4000);
+check("…and stays working while the screen is quiet", (await cardStatus("ag-two")) === "working");
+type2("ag-two", "report done Ready for review");
+check("`fastcode agent done NOTE` shows done with the note", await waitFor(async () => (await cardStatus("ag-two")) === "done" && (await note("ag-two")) === "Ready for review", 6000), `${await cardStatus("ag-two")} ${await note("ag-two")}`);
+await sleep(2100);
+type2("ag-two", "work 4");
+check("a busy marker after a reported done shows working (a stale done can't hide new work)", await waitFor(async () => (await cardStatus("ag-two")) === "working", 6000), await cardStatus("ag-two"));
+check("…and done again when the marker is gone", await waitFor(async () => (await cardStatus("ag-two")) === "done", 12000), await cardStatus("ag-two"));
+check("the order stays pinned through all of it", JSON.stringify(await names()) === order1, await names());
+const outside = (() => { try { execFileSync(process.env.FASTCODE_BIN, ["agent", "done"], { env: { PATH: process.env.PATH }, stdio: "pipe" }); return "exit 0"; } catch (e) { return `exit ${e.status}: ${String(e.stderr)}`; } })();
+check("outside tmux the command fails clearly", outside.startsWith("exit 1") && outside.includes("not inside tmux"), outside);
+
+/* an agent whose session ends */
 await card("ag-main").click();
 await waitFor(async () => (await screen()).includes("[ag-main]"));
 tm("send-keys", "-t", "=ag-main:", "quit", "Enter");
-check("an agent whose session ends shows as exited", await waitFor(async () => (await cardStatus("ag-main")) === "exited", 8000), await cardStatus("ag-main"));
+check("an agent whose session ends shows as done", await waitFor(async () => (await cardStatus("ag-main")) === "done" && (await card("ag-main").textContent()).includes("session ended"), 8000), await cardStatus("ag-main"));
 await card("ag-main").hover(); await card("ag-main").locator("[data-act=kill]").click();
-check("an exited card can be dismissed", await waitFor(async () => !(await names()).includes("ag-main")));
+check("an ended card can be dismissed", await waitFor(async () => !(await names()).includes("ag-main")));
 
 /* leaving the view detaches; nothing leaks */
 const before = ourClients().length;

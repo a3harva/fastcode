@@ -50,8 +50,8 @@ See [Memory](#memory) for how this was measured.
   files, `[`/`]` between hunks, V marks the current file viewed.
 - **Agents view** (the Agents button, or Ctrl+Shift+A): the AI coding agents (pi, Claude Code,
   Codex, aider, opencode, Gemini CLI) running in tmux in this folder or any git worktree of the
-  same repository. A card per agent shows whether it is working or waiting for you, its last
-  line of output, and its worktree and branch (+N commits vs main). Clicking a card shows the
+  same repository. A card per agent shows whether it is working or done (agents can
+  report it themselves with `fastcode agent working|done "note"`), its note or last line, and its worktree and branch (+N commits vs main). Clicking a card shows the
   agent's real tmux session in the centre, exactly as it looks in your own terminal, and you can
   type into it. The eye marks an agent completed (tmux is not touched); the x kills its tmux
   session after a confirm. See [Agents](#agents) and [docs/agents.md](docs/agents.md).
@@ -73,6 +73,7 @@ See [Memory](#memory) for how this was measured.
 ```
 fastcode [PATH] [--port N] [--no-open]
 fastcode guide | config | theme list|set|new|show|check|vars
+fastcode agent working|done [NOTE] | agent hooks
 ```
 
 ## Saving
@@ -127,11 +128,14 @@ tmux new -s search-perf -c ~/src/app-wt/search pi      # shows up as "search-per
 tmux set -t search-perf @fastcode_name "File search"   # optional: a nicer card name
 ```
 
-- **Cards** (right): working agents (recent output, or pi's `Working` / Claude's `esc to
-  interrupt` on screen) and agents waiting for input (quiet); the last meaningful line of the
-  pane; worktree and branch chips. Cards stay put: oldest session first, new agents at the
-  bottom, never reordered by status or output. The view polls every 2 seconds, only
-  while it is open. An agent whose session ends stays as *exited* until dismissed.
+- **Cards** (right): two states, *working* and *done*. Agents report theirs with
+  `fastcode agent working "note"` / `fastcode agent done "note"` (pane options on their own tmux
+  pane; `fastcode agent hooks` prints Claude Code and pi hooks that do it automatically).
+  Without a report, the screen decides (a busy marker or recent output means working). The
+  card shows the note, or the last meaningful line of the pane, and worktree and branch chips.
+  Cards stay put: oldest session first, new agents at the bottom, never reordered by status or
+  output. The view polls every 2 seconds, only while it is open. An agent whose session ends
+  stays as done, marked "session ended", until dismissed.
 - **Terminal** (centre): the real tmux session in xterm.js, with the agent's own UI and your
   tmux status bar, filling the whole centre. tmux sizes the window to whichever terminal you
   used last (`window-size latest`): fastcode here, your own terminal when you type there.

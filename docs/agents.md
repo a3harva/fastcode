@@ -37,19 +37,65 @@ page loads, for the count on the button). One poll runs two small shell scripts:
 only, `tmux capture-pane -p -J` of the last 40 lines and `git rev-list --count main..HEAD` per
 worktree.
 
-| Status | Rule |
+There are two states: **working** (blue, with a spinner) and **done** (green, with a check).
+
+**Agents report their own state.** An agent in tmux runs
+
+    fastcode agent working "Writing the migration"
+    fastcode agent done "Ready for review: 3 commits on feat/x"
+
+which sets options on its own tmux pane (`$TMUX_PANE`, and nothing else): `@fastcode_status`
+(`working` or `done`), `@fastcode_note` (unset without a note) and `@fastcode_at` (when). The
+poll reads them with the panes. The note replaces the card's grey last line. Outside tmux the
+command fails with "not inside tmux". It honours `FASTCODE_TMUX_SOCKET` like the rest of
+fastcode. `fastcode guide` tells agents about it.
+
+| Reported | Shown |
 |---|---|
-| working | a busy marker near the bottom of the screen (pi's `⠴ Working ───`, Claude's or Codex's `esc to interrupt`), or output in the last 3 seconds (`window_activity`) |
-| waiting for input | otherwise: quiet at its prompt |
-| exited | the pane is dead, or the session or agent disappeared since the last poll (kept until you dismiss the card) |
+| `working` | working |
+| `done` | done, unless a busy marker (below) is on screen *and* the window printed something after the report: then working, so a stale done can't hide new work |
+| nothing | working if there is a busy marker near the bottom of the screen (pi's `⠴ Working ───`, Claude's spinner row `✻ Thinking…`, or `esc to interrupt`) or output in the last 3 seconds (`window_activity`); otherwise done |
+
+A pane whose process has exited is done. So is an agent whose session or process disappeared
+since the last poll: its card stays, marked "session ended", until you dismiss it.
+
+**Automatic hooks** (optional, never installed by fastcode): `fastcode agent hooks` prints
+both of these.
+
+- Claude Code, in `~/.claude/settings.json`:
+
+      {
+        "hooks": {
+          "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "fastcode agent working || true" }] }],
+          "Stop": [{ "hooks": [{ "type": "command", "command": "fastcode agent done || true" }] }]
+        }
+      }
+
+- pi, as `~/.pi/agent/extensions/fastcode-status.ts` (or `pi -e <file>`). It uses
+  `agent_settled` rather than `agent_end`, because pi may retry or continue after `agent_end`:
+
+      import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+      export default function (pi: ExtensionAPI) {
+        const bin = process.env.FASTCODE_BIN || "fastcode";
+        const report = (state: string) => {
+          if (process.env.TMUX_PANE) pi.exec(bin, ["agent", state]).catch(() => {});
+        };
+        pi.on("agent_start", async () => report("working"));
+        pi.on("agent_settled", async () => report("done"));
+      }
+
+  Tested: loaded with `pi -e` in tmux, it set `working` when a prompt started and `done` when
+  pi finished.
 
 The card also shows the status's age, the tool, the **last meaningful line** (the screen above
 the agent's input box and status rows, skipping rules, box edges, spinners and prompts), and
 chips for the worktree (`project root` for the main checkout) and the branch with the number of
 commits ahead of `main` (or `master`). Cards are pinned: they are ordered by session creation
 time (`#{session_created}`, then pane), oldest first, so new agents are added at the bottom and
-nothing moves when a status or the output changes; an exited card keeps its place. The Completed
-list is in the order the agents were marked completed. The button's badge counts waiting agents (amber) or, if none, working ones.
+nothing moves when a status or the output changes; an ended card keeps its place. The Completed
+list is in the order the agents were marked completed. The button's badge counts working
+agents; the line at the top reads "N working · N done · N completed".
 
 ## The terminal
 
@@ -117,8 +163,8 @@ terminal server apply as for any terminal.
   them without that second confirmation (`force=1`):
   - the session fastcode itself runs in (from `$TMUX_PANE`);
   - a session that another terminal is showing right now (a tmux client that isn't
-    fastcode's), which may be the terminal you are using. It works from the cards, the header and the Completed list. On an exited
-  card, both buttons just dismiss it.
+    fastcode's), which may be the terminal you are using. It works from the cards, the header and the Completed list. On the card of
+  an agent whose session ended, both buttons just dismiss it.
 
 ## Fonts and colours
 

@@ -539,7 +539,7 @@ i.sev-error { background: var(--err); } i.sev-warning { background: var(--mark-a
 #toast { position: fixed; bottom: 36px; left: 50%; transform: translateX(-50%); background: var(--bg3); border: 1px solid var(--line); border-radius: var(--r-lg); padding: 7px 14px; font: 12px var(--ui); box-shadow: var(--shadow); z-index: 80; }
 
 /* ---------- Agents view: AI agents in tmux (agents.blood) ---------- */
-:root { --ag-work: var(--accent-fg); --ag-wait: var(--mark-active); --ag-ok: var(--gi); }
+:root { --ag-work: var(--accent-fg); --ag-ok: var(--gi); }
 body.agents #side, body.agents #resizer, body.agents #tabs, body.agents #crumbs, body.agents #banner, body.agents #editor, body.agents #panel, body.agents #view-switches, body.agents #btn-fetch { display: none !important; }
 #agents, #agents-proj { display: none; }
 body.agents #agents { display: flex; flex: 1; min-height: 0; }
@@ -547,7 +547,6 @@ body.agents #agents-proj { display: block; flex: 1; text-align: center; font: 12
 body.agents .main-top-bar-spacer { display: none; }
 #agents-proj b { color: var(--fg); font-weight: 600; }
 .view-switch .ag-badge { font: 600 10px/14px var(--ui); background: var(--accent); color: var(--on-accent, #fff); border-radius: 8px; padding: 0 5px; }
-.view-switch .ag-badge.warn { background: var(--ag-wait); color: var(--on-mark-active, var(--bg)); }
 #ag-stage { flex: 1; min-width: 0; display: flex; flex-direction: column; margin: 10px 0 10px 10px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--bg); overflow: hidden; }
 #ag-hd { height: 36px; flex: none; display: flex; align-items: center; gap: 9px; padding: 0 8px 0 12px; border-bottom: 1px solid var(--line); background: var(--bg3); font: 12px var(--ui); }
 #ag-hd .nm { font-weight: 600; font-size: 13px; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -570,7 +569,7 @@ body.agents .main-top-bar-spacer { display: none; }
 .ag-card.on { border-color: var(--accent); background: var(--sel); }
 .ag-card::before { content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px; border-radius: 2px; background: var(--faint); }
 .ag-card.working::before { background: var(--ag-work); }
-.ag-card.waiting::before { background: var(--ag-wait); }
+.ag-card.done::before { background: var(--ag-ok); }
 .ag-card .r1 { display: flex; align-items: center; gap: 7px; }
 .ag-card .tl { font: 12px var(--mono); color: var(--dim); }
 .ag-card .nm { font-weight: 600; font-size: 13px; color: var(--fg); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -578,8 +577,8 @@ body.agents .main-top-bar-spacer { display: none; }
 .ag-st { display: inline-flex; align-items: center; gap: 5px; }
 .ag-card .ag-st { font-size: 11px; margin-top: 4px; display: flex; color: var(--dim); }
 .ag-st.working .lbl { color: var(--ag-work); }
-.ag-st.waiting .lbl { color: var(--fg); }
-.ag-st.exited .lbl { color: var(--faint); }
+.ag-st.done .lbl { color: var(--ag-ok); }
+.ag-card .last.note { color: var(--fg); }
 .ag-card .last { margin-top: 5px; font: 11px/15px var(--mono); color: var(--dim); overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; word-break: break-word; }
 .ag-card .r3 { display: flex; gap: 5px; margin-top: 7px; flex-wrap: wrap; }
 .ag-chip { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 10px; padding: 0 7px; line-height: 17px; color: var(--dim); white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
@@ -595,9 +594,7 @@ body.agents .main-top-bar-spacer { display: none; }
 .ag-ibtn svg { display: block; }
 .ag-spin { width: 10px; height: 10px; border: 2px solid var(--ag-work); border-right-color: transparent; border-radius: 50%; animation: ag-spin .8s linear infinite; flex: none; }
 @keyframes ag-spin { to { transform: rotate(360deg); } }
-.ag-pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--ag-wait); animation: ag-pulse 1.4s ease-in-out infinite; flex: none; }
-@keyframes ag-pulse { 50% { opacity: .35; } }
-.ag-off { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--faint); flex: none; }
+.ag-check { color: var(--ag-ok); display: inline-flex; flex: none; }
 #ag-done { flex: none; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--bg2); }
 #ag-done-hd { height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 10px; cursor: pointer; color: var(--dim); width: 100%; }
 #ag-done-hd:hover { color: var(--fg); }
@@ -3137,15 +3134,15 @@ const AG_SVG = {
   x: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
 };
 const AG_TOOL = { pi: "π", claude: "✳", codex: "◎", aider: "◆", opencode: "◇", gemini: "✦" };
-const AG_LABEL = { working: "working", waiting: "waiting for input", exited: "exited" };
+const AG_LABEL = { working: "working", done: "done" };
 $("#ag-hd-hide").innerHTML = AG_SVG.eye; $("#ag-hd-kill").innerHTML = AG_SVG.x;
 function agNow() { return AG.list ? AG.list.now + Math.round((performance.now() - AG.t0) / 1000) : Math.round(Date.now() / 1000); }
 function agAgo(s) { s = Math.max(0, s | 0); return s < 60 ? s + "s" : s < 3600 ? (s / 60 | 0) + "m" : s < 86400 ? (s / 3600 | 0) + "h " + ((s % 3600) / 60 | 0) + "m" : (s / 86400 | 0) + "d"; }
-function agStIcon(st) { return st === "working" ? '<span class="ag-spin"></span>' : st === "waiting" ? '<span class="ag-pulse"></span>' : '<span class="ag-off"></span>'; }
+function agStIcon(st) { return st === "working" ? '<span class="ag-spin"></span>' : '<span class="ag-check"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5 9-10"/></svg></span>'; }
 function agAll() { return AG.list ? AG.list.agents : []; }
 function agFind(pane) { return agAll().find(a => a.pane === pane) || AG.gone.get(pane); }
 // cards: live agents that are not marked completed, then agents that went away this session
-// Pinned order (as the server sends it): by session creation time, then pane; exited cards keep
+// Pinned order (as the server sends it): by session creation time, then pane; ended agents keep
 // their place. Status and output never move a card.
 const agPaneNum = a => +String(a.pane).replace("%", "") || 0;
 function agCards() { return [...agAll().filter(a => !a.hidden), ...AG.gone.values()].sort((a, b) => a.created - b.created || agPaneNum(a) - agPaneNum(b)); }
@@ -3167,39 +3164,38 @@ async function agPoll() {
     // fastcode's own attach or resize makes the agent redraw, which tmux counts as output: right
     // after one, only a busy marker on screen means working
     const x = AG.terms.get(a.pane);
-    if (a.status === "working" && !a.busy && x && performance.now() - (x.resizedAt || 0) < 5000) a.status = "waiting";
+    if (a.status === "working" && !a.busy && a.reported !== "working" && x && performance.now() - (x.resizedAt || 0) < 5000) a.status = "done";
     const s = AG.since.get(a.pane);
-    if (!s || s.st !== a.status) AG.since.set(a.pane, { st: a.status, t: s ? now : (a.status === "waiting" ? a.activity : now) });
+    if (!s || s.st !== a.status) AG.since.set(a.pane, { st: a.status, t: s ? now : (a.status === "done" ? (a.reported === "done" ? a.reported_at : a.activity) : (a.reported === "working" ? a.reported_at : now)) });
     AG.gone.delete(a.pane);
   }
-  // an agent that disappeared (session killed, agent quit) stays as "exited" until dismissed
-  for (const [pane, a] of before) if (!j.agents.some(b => b.pane === pane) && !a.hidden && !a.killed) AG.gone.set(pane, { ...a, status: "exited" });
+  // an agent that disappeared (session killed, agent quit) stays as done, marked ended, until dismissed
+  for (const [pane, a] of before) if (!j.agents.some(b => b.pane === pane) && !a.hidden && !a.killed) AG.gone.set(pane, { ...a, status: "done", gone: true });
   agBadge();
   if (AG.open) agDraw();
 }
 function agBadge() {
   const live = agAll().filter(a => !a.hidden);
-  const working = live.filter(a => a.status === "working").length, waiting = live.filter(a => a.status === "waiting").length;
+  const working = live.filter(a => a.status === "working").length, done = live.filter(a => a.status === "done").length;
   const b = $("#ag-badge");
-  b.hidden = !(working || waiting);
-  b.textContent = waiting || working;
-  b.className = "ag-badge" + (waiting ? " warn" : "");
-  b.title = `${working} working, ${waiting} waiting for input`;
+  b.hidden = !working;
+  b.textContent = working;
+  b.title = `${working} working, ${done} done`;
 }
 function agDraw() {
   const list = agCards(), now = agNow(), j = AG.list;
   if (AG.sel && !agFind(AG.sel)) AG.sel = "";
   if (!AG.sel && list.length) AG.sel = list[0].pane;
-  const working = list.filter(a => a.status === "working").length, waiting = list.filter(a => a.status === "waiting").length, hidden = agAll().filter(a => a.hidden).sort((a, b) => a.hidden_order - b.hidden_order);
-  $("#agents-proj").innerHTML = `<b>${esc(j ? j.project : baseOf(S.root))}</b> · ${esc(S.root)} · ${working} working · ${waiting} waiting · ${hidden.length} completed`;
+  const working = list.filter(a => a.status === "working").length, done = list.filter(a => a.status === "done").length, hidden = agAll().filter(a => a.hidden).sort((a, b) => a.hidden_order - b.hidden_order);
+  $("#agents-proj").innerHTML = `<b>${esc(j ? j.project : baseOf(S.root))}</b> · ${esc(S.root)} · ${working} working · ${done} done · ${hidden.length} completed`;
   $("#ag-scope").textContent = j ? `this folder${j.worktrees ? ` + ${j.worktrees} worktree${j.worktrees > 1 ? "s" : ""}` : ""}` : "";
   $("#ag-cards").innerHTML = list.map(a => {
-    const since = AG.since.get(a.pane), age = a.status === "exited" ? "" : agAgo(now - (since ? since.t : a.activity)), wt = agWorktree(a);
+    const since = AG.since.get(a.pane), age = a.gone ? "" : agAgo(now - (since ? since.t : a.activity)), wt = agWorktree(a);
     return `<div class="ag-card ${a.status}${a.pane === AG.sel ? " on" : ""}" data-pane="${esc(a.pane)}" title="tmux ${esc(a.session)} ${esc(a.pane)}">
       <div class="r1"><span class="tl" title="${esc(a.tool)}">${AG_TOOL[a.tool] || "▸"}</span><span class="nm">${esc(a.name)}</span><span class="age">${age}</span></div>
-      <div class="acts"><button class="ag-ibtn" data-act="hide" title="${a.status === "exited" ? "Dismiss" : "Mark completed (hide); tmux is not touched"}">${AG_SVG.eye}</button><button class="ag-ibtn danger" data-act="kill" title="${a.status === "exited" ? "Dismiss" : "Kill tmux session"}">${AG_SVG.x}</button></div>
-      <div class="ag-st ${a.status}">${agStIcon(a.status)}<span class="lbl">${AG_LABEL[a.status]}</span><span>· ${esc(a.tool)}${age ? " · " + age : ""}</span></div>
-      <div class="last" title="${esc(a.last)}">${esc(a.last.length > 84 ? "…" + a.last.slice(-83).trimStart() : a.last || " ")}</div>
+      <div class="acts"><button class="ag-ibtn" data-act="hide" title="${a.gone ? "Dismiss" : "Mark completed (hide); tmux is not touched"}">${AG_SVG.eye}</button><button class="ag-ibtn danger" data-act="kill" title="${a.gone ? "Dismiss" : "Kill tmux session"}">${AG_SVG.x}</button></div>
+      <div class="ag-st ${a.status}">${agStIcon(a.status)}<span class="lbl">${AG_LABEL[a.status]}</span><span>· ${esc(a.tool)}${age ? " · " + age : ""}${a.gone ? " · session ended" : ""}</span></div>
+      ${a.note ? `<div class="last note" title="${esc(a.note)}">${esc(a.note)}</div>` : `<div class="last" title="${esc(a.last)}">${esc(a.last.length > 84 ? "…" + a.last.slice(-83).trimStart() : a.last || " ")}</div>`}
       <div class="r3"><span class="ag-chip wt" title="${esc(wt.path)}">${esc(wt.chip)}</span><span class="ag-chip br" title="${a.ahead ? a.ahead + " commits ahead of " + esc(j.base) : ""}">${esc(agBranch(a))}</span></div>
     </div>`;
   }).join("") || `<div class="ag-note">${j && j.error ? esc(j.error) : "No agents running in this folder or its worktrees."}</div>`;
@@ -3219,7 +3215,7 @@ function agDrawStage() {
   const since = AG.since.get(a.pane);
   $("#ag-hd-st").innerHTML = agStIcon(a.status);
   $("#ag-hd-name").textContent = a.name;
-  $("#ag-hd-meta").innerHTML = `<span>${AG_TOOL[a.tool] || ""} ${esc(a.tool)}</span><span>·</span><span class="ag-st ${a.status}"><span class="lbl">${AG_LABEL[a.status]}</span></span>${a.status !== "exited" && since ? `<span>${agAgo(now - since.t)}</span>` : ""}`;
+  $("#ag-hd-meta").innerHTML = `<span>${AG_TOOL[a.tool] || ""} ${esc(a.tool)}</span><span>·</span><span class="ag-st ${a.status}"><span class="lbl">${AG_LABEL[a.status]}</span></span>${a.note ? `<span>· ${esc(a.note)}</span>` : ""}${a.gone ? "<span>· session ended</span>" : ""}${!a.gone && since ? `<span>${agAgo(now - since.t)}</span>` : ""}`;
   $("#ag-hd-hide").title = a.hidden ? "Show it again" : "Mark completed: hide it in Completed agents (tmux is not touched)";
   $("#ag-hd-hide").innerHTML = a.hidden ? AG_SVG.eyeOpen : AG_SVG.eye;
   const wt = agWorktree(a), base = AG.list && AG.list.base;
@@ -3228,7 +3224,7 @@ function agDrawStage() {
 }
 async function agShowTerm(a) {
   let x = AG.terms.get(a.pane);
-  if (a.status === "exited" && !x) { for (const y of AG.terms.values()) y.pane.hidden = true; return; }
+  if (a.gone && !x) { for (const y of AG.terms.values()) y.pane.hidden = true; return; }
   if (!x) {
     if (!S.termPort) { toast("Terminals are not available"); return; }
     await loadTermJs();
@@ -3303,7 +3299,7 @@ async function agSetHidden(a, hide) {
   agBadge(); agDraw(); agPoll();
 }
 function agAskKill(a, btn) {
-  if (a.status === "exited") { AG.gone.delete(a.pane); if (AG.sel === a.pane) AG.sel = ""; agDraw(); return; }
+  if (a.gone) { AG.gone.delete(a.pane); if (AG.sel === a.pane) AG.sel = ""; agDraw(); return; }
   AG.confirm = a;
   const warn = [];
   if (a.is_self) warn.push(`This is the tmux session <b>fastcode itself runs in</b>: killing it stops this editor too.`);
@@ -3335,7 +3331,7 @@ $("#ag-cards").addEventListener("click", e => {
   const card = e.target.closest(".ag-card"); if (!card) return;
   const a = agFind(card.dataset.pane); if (!a) return;
   const act = e.target.closest("[data-act]");
-  if (act && act.dataset.act === "hide") { if (a.status === "exited") { AG.gone.delete(a.pane); if (AG.sel === a.pane) AG.sel = ""; agDraw(); } else agSetHidden(a, true); return; }
+  if (act && act.dataset.act === "hide") { if (a.gone) { AG.gone.delete(a.pane); if (AG.sel === a.pane) AG.sel = ""; agDraw(); } else agSetHidden(a, true); return; }
   if (act && act.dataset.act === "kill") { agAskKill(a, act); return; }
   agSelect(a.pane);
 });
@@ -3346,7 +3342,7 @@ $("#ag-done-list").addEventListener("click", e => {
   if (act.dataset.act === "unhide") agSetHidden(a, false); else agAskKill(a, act);
 });
 $("#ag-done-hd").onclick = () => $("#ag-done").classList.toggle("open");
-$("#ag-hd-hide").onclick = () => { const a = agFind(AG.sel); if (a) { if (a.status === "exited") { AG.gone.delete(a.pane); AG.sel = ""; agDraw(); } else agSetHidden(a, !a.hidden); } };
+$("#ag-hd-hide").onclick = () => { const a = agFind(AG.sel); if (a) { if (a.gone) { AG.gone.delete(a.pane); AG.sel = ""; agDraw(); } else agSetHidden(a, !a.hidden); } };
 $("#ag-hd-kill").onclick = e => { const a = agFind(AG.sel); if (a) agAskKill(a, e.currentTarget); };
 $("#ag-c-no").onclick = agConfirmClose;
 $("#ag-c-yes").onclick = agKill;

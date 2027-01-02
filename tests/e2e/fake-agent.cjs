@@ -4,6 +4,7 @@
 //   start:   prints a banner and an input box, then waits ("waiting for input")
 //   "work N" prints a `⠋ Working` spinner line for N seconds ("working"), then a result and a
 //            question, and waits again
+//   "report working|done [note]"  runs `fastcode agent working|done [note]` ($FASTCODE_BIN)
 //   "quit"   exits
 // `--work N` starts with N seconds of work.
 const readline = require("node:readline");
@@ -38,6 +39,15 @@ const answer = line => {
   const l = line.trim();
   if (busy) return;
   if (l === "quit") { console.log("bye"); process.exit(0); }
+  // "report done Some note": what an agent does with `fastcode agent done "Some note"`
+  const r = /^report\s+(\S+)\s*(.*)$/.exec(l);
+  if (r) {
+    const bin = process.env.FASTCODE_BIN || "fastcode";
+    try { require("node:child_process").execFileSync(bin, ["agent", r[1], ...(r[2] ? [r[2]] : [])], { stdio: "inherit" }); console.log(`reported ${r[1]}`); }
+    catch (e) { console.log(`report failed: ${e.message}`); }
+    box();
+    return;
+  }
   const m = /^work\s+(\d+)/.exec(l);
   if (m) { work(+m[1], () => { console.log(`finished the task: ${l}`); console.log("? Shall I continue with the next step? (y/n)"); box(); }); return; }
   console.log(`you said: ${l}`);

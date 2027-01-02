@@ -114,9 +114,9 @@ test "the nearest agent in the pane's process tree wins" {
 }
 
 test "panes and clients parse" {
-    let panes = parse_panes("work\t1700000000\t%3\t4242\tnode\t/src/app\t1700000100\tMy task\t0\t1\nbroken line\n")
+    let panes = parse_panes("work\t1700000000\t%3\t4242\tnode\t/src/app\t1700000100\tMy task\t0\t1\tdone\tTests pass\t1700000090\nbroken line\n")
     assert panes.len() == 1
-    assert panes[0] == PaneInfo { session: "work", created: 1700000000, pane: "%3", pid: 4242, command: "node", path: "/src/app", activity: 1700000100, name: "My task", dead: false, window: "1" }
+    assert panes[0] == PaneInfo { session: "work", created: 1700000000, pane: "%3", pid: 4242, command: "node", path: "/src/app", activity: 1700000100, name: "My task", dead: false, window: "1", reported: "done", note: "Tests pass", reported_at: 1700000090 }
     let clients = parse_clients("work\t133\t37\tattached,UTF-8\t50\t11\nwork\t90\t30\tattached,ignore-size,UTF-8\t90\t12\nwork\t80\t24\tattached\t10\t13\nother\t10\t10\tattached\t99\t14\nmine\t150\t40\tattached\t99\t15\n")
     let procs = parse_ps("11 1 tmux a\n12 7 tmux attach-session -f ignore-size -t =work\n13 1 tmux\n14 1 tmux\n15 7 tmux attach-session -t =mine\n")
     assert clients[0] == ClientInfo { session: "work", width: 133, height: 37, ignore_size: false, activity: 50, pid: 11 }
@@ -127,13 +127,28 @@ test "panes and clients parse" {
     assert viewer_count("mine", clients, procs, 8) == 1
 }
 
+test "status: what the agent reports wins, but a stale done can't hide new work" {
+    // reported working: working, even on a quiet screen
+    assert agent_status(PI_WAITING, 100, false, "working", 50, 10) == "working"
+    // reported done: done, even with recent output (e.g. a redraw)
+    assert agent_status(PI_WAITING, 0, false, "done", 50, 60) == "done"
+    // reported done, but a busy marker appeared after the report: working
+    assert agent_status(PI_WORKING, 0, false, "done", 50, 60) == "working"
+    // a busy marker from before the report (the screen not redrawn since): still done
+    assert agent_status(PI_WORKING, 100, false, "done", 50, 40) == "done"
+    // anything else reported counts as no report
+    assert agent_status(PI_WAITING, 100, false, "blocked", 50, 60) == "done"
+}
+
 test "status: busy markers, recent output, quiet" {
     assert screen_busy(PI_WORKING) && screen_busy(CLAUDE_WORKING)
     assert !screen_busy(PI_WAITING) && !screen_busy(SHELL_SCREEN)
-    assert agent_status(PI_WORKING, 100, false) == "working"
-    assert agent_status(PI_WAITING, 100, false) == "waiting"
-    assert agent_status(PI_WAITING, 1, false) == "working"
-    assert agent_status(PI_WORKING, 0, true) == "exited"
+    // no self-report: the screen decides
+    assert agent_status(PI_WORKING, 100, false, "", 0, 0) == "working"
+    assert agent_status(PI_WAITING, 100, false, "", 0, 0) == "done"
+    assert agent_status(PI_WAITING, 1, false, "", 0, 0) == "working"
+    // an exited pane is done
+    assert agent_status(PI_WORKING, 0, true, "working", 0, 0) == "done"
     assert !is_busy_line("Working tree clean")
     assert is_busy_line("⠋ Working ──── 3s")
     assert is_busy_line("✻ Thundering…") && is_busy_line("  · Thundering… (9s · ↓ 675 tokens)")
@@ -162,10 +177,10 @@ test "agents are built only for this project's worktrees, never fastcode's own s
     assert agents[1].name == "Nice name" && agents[1].tool == "codex" && !agents[1].main_checkout && agents[1].branch == "feat/x" && agents[1].hidden
     assert agents[1].key == "b@11" && agents[1].is_self && !agents[0].is_self && agents[1].hidden_order == 1
     apply_details(mut agents, 100, "%1\0${PI_WORKING}\u{1e}%2\0${PI_WAITING}\u{1e}ahead\0/src/app-wt/feature\0 3\n\u{1e}")
-    assert agents[0].status == "working" && agents[1].status == "waiting" && agents[0].busy && !agents[1].busy
+    assert agents[0].status == "working" && agents[1].status == "done" && agents[0].busy && !agents[1].busy
     assert agents[1].ahead == 3 && agents[0].ahead == 0
     // the order is pinned: by session creation time, never by status or output
-    agents[1].status = "waiting"
+    agents[1].status = "done"
     agents[0].status = "working"
     agents[0].activity = 999
     sort_agents(mut agents)

@@ -40,6 +40,8 @@ cleanup() {
     [ -n "${cpid:-}" ] && { pkill -P "$cpid" 2>/dev/null; kill "$cpid" 2>/dev/null; } || true
 }
 trap cleanup EXIT
+# the fake agents report their state with this build (`fastcode agent ...`)
+FASTCODE_BIN="$repo/fastcode"; export FASTCODE_BIN
 T new-session -d -s ag-main -x 120 -y 36 -c "$fix" "node $work/agbin/pi"
 T set-option -g status-right "e2e"
 T new-session -d -s ag-one -x 120 -y 36 -c "$fix-wt/one" "node $work/agbin/claude --work 900"

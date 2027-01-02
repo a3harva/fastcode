@@ -1,0 +1,143 @@
+namespace fastcode
+
+// `fastcode agent working|done [NOTE]`: an AI agent running in tmux tells fastcode's Agents view
+// what it is doing. It sets tmux pane options on the caller's own pane ($TMUX_PANE), which the
+// Agents view reads in its poll (agents.blood, PANE_FORMAT):
+//     @fastcode_status   working | done
+//     @fastcode_note     a short note shown on the card (unset when no note is given)
+//     @fastcode_at       when it was set (Unix time)
+// `fastcode agent hooks` prints copy-paste hooks for Claude Code and pi that call it.
+
+pub const AGENT_USAGE: str = """
+    fastcode agent working [NOTE]       in tmux: tell the Agents view this agent is working
+    fastcode agent done [NOTE]          ... or done (NOTE: a short line shown on its card)
+    fastcode agent hooks                hooks for Claude Code and pi that do this automatically
+    """
+
+pub const AGENT_HOOKS: str = """
+    # Report your state to fastcode's Agents view automatically
+
+    Both hooks run `fastcode agent working` when the agent starts on a prompt and
+    `fastcode agent done` when it finishes. They only act inside tmux ($$TMUX_PANE set).
+    fastcode must be on PATH (inside fastcode's own terminal, $$FASTCODE_BIN points at it).
+
+    ## Claude Code
+
+    Merge into ~/.claude/settings.json (or .claude/settings.json in a project):
+
+        {
+          "hooks": {
+            "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "fastcode agent working || true" }] }],
+            "Stop": [{ "hooks": [{ "type": "command", "command": "fastcode agent done || true" }] }]
+          }
+        }
+
+    ## pi
+
+    Save as ~/.pi/agent/extensions/fastcode-status.ts (or load it with `pi -e <file>`):
+
+        // Tells fastcode's Agents view when pi is working and when it is done.
+        import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+        export default function (pi: ExtensionAPI) {
+          const bin = process.env.FASTCODE_BIN || "fastcode";
+          const report = (state: string) => {
+            if (process.env.TMUX_PANE) pi.exec(bin, ["agent", state]).catch(() => {});
+          };
+          pi.on("agent_start", async () => report("working"));
+          // agent_settled: pi will not continue on its own (agent_end can be followed by retries)
+          pi.on("agent_settled", async () => report("done"));
+        }
+    """
+
+/// A tmux pane id as `$TMUX_PANE` holds it: `%` and digits.
+pub fn valid_pane_id(p: str) -> bool {
+    if p.len() < 2 || p.len() > 12 || p.byte(0) != '%' { return false }
+    for i in 1..p.len() {
+        let b = p.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// A note as one short line: tabs and line breaks become spaces (the poll reads tab-separated
+/// fields), at most 200 bytes.
+pub fn clean_note(words: [str]) -> str {
+    let joined = std.text.join(words.to_vec(), " ")
+    let out = std.bytes.Bytes.new()
+    for i in 0..joined.len() {
+        let b = joined.byte(i)
+        out.push_byte(if b == '\t' || b == '\n' || b == '\r' { ' ' } else { b })
+    }
+    let s = std.text.from_utf8_lossy(out.view_of()).trim()
+    if s.len() <= 200 { return s }
+    let end = s.floor_char_boundary(199)
+    let v: view str = s[0..end]
+    let t = v.to_owned()
+    t.push("…")
+    t
+}
+
+priv const SET_STATUS: str = r#"
+F="$1"; V="$2"; pane="$3"; state="$4"; note="$5"
+tm() { if [ -n "$F" ]; then tmux "$F" "$V" "$@"; else tmux "$@"; fi; }
+now=$(date +%s)
+if [ -n "$note" ]; then
+  tm set-option -p -t "$pane" @fastcode_status "$state" \; set-option -p -t "$pane" @fastcode_at "$now" \; set-option -p -t "$pane" @fastcode_note "$note"
+else
+  tm set-option -p -t "$pane" @fastcode_status "$state" \; set-option -p -t "$pane" @fastcode_at "$now" \; set-option -pu -t "$pane" @fastcode_note
+fi
+"#
+
+priv fn say(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s))
+}
+
+/// Runs `fastcode agent ...`; `.None` when `argv` is not an agent command.
+pub fn agent_command(argv: Vec<str>) -> Option<u8> needs { std.sys.Host } {
+    if argv.is_empty() || argv[0] != "agent" { return .None }
+    let sub = argv.get_cloned(1) ?? ""
+    if sub == "hooks" {
+        say(AGENT_HOOKS)
+        return .Some(0)
+    }
+    if sub != "working" && sub != "done" {
+        std.sys.Stdio.eprintln("fastcode agent: say `working` or `done`\n$AGENT_USAGE")
+        return .Some(2)
+    }
+    let pane = std.sys.Env.var_non_empty("TMUX_PANE") ?? {
+        std.sys.Stdio.eprintln("fastcode agent: not inside tmux ($$TMUX_PANE is not set); the Agents view only shows agents running in tmux")
+        return .Some(1)
+    }
+    if !valid_pane_id(pane) {
+        std.sys.Stdio.eprintln("fastcode agent: $$TMUX_PANE is not a tmux pane id: $pane")
+        return .Some(1)
+    }
+    let note = clean_note(argv.slice(2, argv.len()))
+    let prefix = tmux_prefix(std.sys.Env.var_non_empty("FASTCODE_TMUX_SOCKET"), std.sys.Env.var_non_empty("TMUX"))
+    let args: Vec<str> = ["sh", "-c", SET_STATUS.clone(), "sh"]
+    if prefix.len() == 2 { args.push(prefix[0].clone()); args.push(prefix[1].clone()) } else { args.push(""); args.push("") }
+    args.push(pane.clone())
+    args.push(sub.clone())
+    args.push(note.clone())
+    let cmd = std.sys.argv_command(args)
+    cmd.timeout_ns = 10 * 1000 * 1000 * 1000
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } | std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("fastcode agent: tmux could not set the status of pane $pane")
+            return .Some(1)
+        }
+    }
+    .Some(0)
+}
+
+test "pane ids and notes" {
+    assert valid_pane_id("%0") && valid_pane_id("%123")
+    assert !valid_pane_id("") && !valid_pane_id("%") && !valid_pane_id("12") && !valid_pane_id("%1;x") && !valid_pane_id("%-1")
+    assert clean_note(["Tests", "pass"]) == "Tests pass"
+    assert clean_note(["a\tb\nc"]) == "a b c"
+    assert clean_note([]) == ""
+    let long = "é".repeat(150)
+    let n = clean_note([long])
+    assert n.len() <= 203 && n.ends_with("…")
+}

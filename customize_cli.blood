@@ -100,6 +100,14 @@ priv const GUIDE: str = """
     `custom.css` is plain CSS applied after the themes, e.g. `#side { font-size: 14px; }`.
     Use theme colours as `var(--bg2)` and so on. Prefer a theme for colour changes.
 
+    ## The Agents view: report your state
+
+    If you are an AI agent running in tmux, tell fastcode's Agents view what you are doing:
+    `fastcode agent working "short note"` when you start on a task, and
+    `fastcode agent done "short note"` when you finish or need the user. The note is shown on
+    your card. `fastcode agent hooks` prints hooks for Claude Code and pi that do this
+    automatically.
+
     ## Check your work
 
     `fastcode theme check` validates `settings.json` and every theme file and prints one line

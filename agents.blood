@@ -40,6 +40,11 @@ pub struct PaneInfo {
     name: str = ""
     dead: bool = false
     window: str = ""
+    /// What the agent reported with `fastcode agent working|done` (pane option
+    /// `@fastcode_status`), its note (`@fastcode_note`) and when (`@fastcode_at`, Unix time).
+    reported: str = ""
+    note: str = ""
+    reported_at: u64 = 0
 }
 
 /// One process, from `ps -e -o pid= -o ppid= -o args=`.
@@ -75,10 +80,16 @@ pub struct Agent {
     window: str
     pid: u64
     tool: str
-    /// `working`, `waiting` or `exited`.
+    /// `working` or `done` (see `agent_status`).
     status: str
+    /// What the agent reported itself (`working`, `done`, or empty), and its note.
+    reported: str
+    note: str
+    reported_at: u64
     /// Whether the screen shows a busy marker (working is then certain, not just recent output).
     busy: bool
+    /// The pane's process has exited (tmux `remain-on-exit`).
+    dead: bool
     /// Unix time of the window's last output.
     activity: u64
     last: str
@@ -117,7 +128,7 @@ pub struct AgentPrefs {
     hidden: Vec<str> = []
 }
 
-pub const PANE_FORMAT: str = "#{session_name}\t#{session_created}\t#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}\t#{window_activity}\t#{@fastcode_name}\t#{pane_dead}\t#{window_index}"
+pub const PANE_FORMAT: str = "#{session_name}\t#{session_created}\t#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}\t#{window_activity}\t#{@fastcode_name}\t#{pane_dead}\t#{window_index}\t#{@fastcode_status}\t#{@fastcode_note}\t#{@fastcode_at}"
 pub const CLIENT_FORMAT: str = "#{session_name}\t#{client_width}\t#{client_height}\t#{client_flags}\t#{client_activity}\t#{client_pid}"
 
 // ---------- pure parsing ----------
@@ -182,6 +193,8 @@ pub fn parse_panes(text: str) -> Vec<PaneInfo> {
         out.push(PaneInfo {
             session: f[0].clone(), created: num(f[1]), pane: f[2].clone(), pid: num(f[3]), command: f[4].clone(),
             path: f[5].clone(), activity: num(f[6]), name: f[7].clone(), dead: f[8] == "1", window: f[9].clone(),
+            reported: if f.len() > 10 { f[10].clone() } else { "" }, note: if f.len() > 11 { f[11].clone() } else { "" },
+            reported_at: if f.len() > 12 { num(f[12]) } else { 0 },
         })
     }
     out
@@ -357,11 +370,20 @@ pub fn screen_busy(text: str) -> bool {
     false
 }
 
-/// `working` (a busy marker, or output in the last 3 seconds) or `waiting` (quiet).
-pub fn agent_status(screen: str, quiet_secs: u64, dead: bool) -> str {
-    if dead { return "exited" }
-    if screen_busy(screen) || quiet_secs < 3 { return "working" }
-    "waiting"
+/// The agent's state: `working` or `done`. Agents report it themselves (`fastcode agent
+/// working|done`); the screen is the fallback.
+/// - an exited pane is done;
+/// - a reported `working` is working;
+/// - a reported `done` is done, unless a busy marker is on screen and the window printed
+///   something after the report (a stale done must not hide new work);
+/// - with no report: a busy marker or output in the last 3 seconds is working, else done.
+pub fn agent_status(screen: str, quiet_secs: u64, dead: bool, reported: str, reported_at: u64, activity: u64) -> str {
+    if dead { return "done" }
+    let busy = screen_busy(screen)
+    if reported == "working" { return "working" }
+    if reported == "done" { return if busy && activity > reported_at { "working" } else { "done" } }
+    if busy || quiet_secs < 3 { return "working" }
+    "done"
 }
 
 /// The last meaningful line on the screen: above the agent's input box and status rows, without
@@ -452,9 +474,9 @@ pub fn build_agents(root: str, own_pid: u64, self_session: str, worktrees: [Work
         out.push(Agent {
             key: key.clone(), session: p.session.clone(), name: if p.name.is_empty() { p.session.clone() } else { p.name.clone() },
             created: p.created, pane: p.pane.clone(), window: p.window.clone(), pid: p.pid, tool,
-            status: if p.dead { "exited" } else { "waiting" }, busy: false, activity: p.activity, last: "", path: p.path.clone(),
+            status: if p.dead { "done" } else { "working" }, reported: p.reported.clone(), note: p.note.clone(), reported_at: p.reported_at, busy: false, activity: p.activity, last: "", path: p.path.clone(),
             worktree: w.path.clone(), main_checkout: wi == 0, branch: w.branch.clone(), ahead: 0,
-            hidden: hidden.contains(key), hidden_order: index_of(hidden, key), viewers, is_self: !self_session.is_empty() && p.session == self_session,
+            dead: p.dead, hidden: hidden.contains(key), hidden_order: index_of(hidden, key), viewers, is_self: !self_session.is_empty() && p.session == self_session,
         })
     }
     out
@@ -471,7 +493,8 @@ pub fn apply_details(mut agents: Vec<Agent>, now: u64, text: str) {
                 if agents[i].pane == pane {
                     let quiet = if now > agents[i].activity { now - agents[i].activity } else { 0 }
                     agents[i].last = last_line(parts[1])
-                    agents[i].status = agent_status(parts[1], quiet, agents[i].status == "exited")
+                    let a = agents[i].clone()
+                    agents[i].status = agent_status(parts[1], quiet, a.dead, a.reported, a.reported_at, a.activity)
                     agents[i].busy = screen_busy(parts[1])
                 }
             }

@@ -7,6 +7,7 @@ const USAGE: str = """
     Markdown is edited rendered, like a document; other text files as plain text.
 
     Customising (themes, fonts, CSS; no rebuild needed). AI agents: run `fastcode guide`.
+    AI agents in tmux: report your state to the Agents view with `fastcode agent working|done`.
     """
 
 priv struct Args {
@@ -167,6 +168,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live, pty.PtySys, std.os.Libc } {
         let argv = std.os.args()
         if customize_command(argv) is .Some(code) { return code }
+        if agent_command(argv) is .Some(code) { return code }
         let args = parse_args(argv) catch {
             BadArgs { message } => {
                 std.sys.Stdio.eprintln("fastcode: $message")
@@ -177,6 +179,7 @@ pub fn main() -> u8 {
         if args.help {
             std.sys.Stdio.eprintln(USAGE)
             std.sys.Stdio.eprintln(CUSTOMIZE_USAGE)
+            std.sys.Stdio.eprintln(AGENT_USAGE)
             return 0
         }
         let setup = prepare(args) catch {
