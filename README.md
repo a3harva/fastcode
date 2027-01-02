@@ -128,8 +128,9 @@ tmux set -t search-perf @fastcode_name "File search"   # optional: a nicer card 
 ```
 
 - **Cards** (right): working agents (recent output, or pi's `Working` / Claude's `esc to
-  interrupt` on screen) and agents waiting for input (quiet), waiting ones first; the last
-  meaningful line of the pane; worktree and branch chips. The view polls every 2 seconds, only
+  interrupt` on screen) and agents waiting for input (quiet); the last meaningful line of the
+  pane; worktree and branch chips. Cards stay put: oldest session first, new agents at the
+  bottom, never reordered by status or output. The view polls every 2 seconds, only
   while it is open. An agent whose session ends stays as *exited* until dismissed.
 - **Terminal** (centre): the real tmux session in xterm.js, with the agent's own UI and your
   tmux status bar, filling the whole centre. tmux sizes the window to whichever terminal you

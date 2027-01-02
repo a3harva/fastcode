@@ -90,6 +90,8 @@ pub struct Agent {
     /// Commits the worktree's HEAD has that the base branch has not (0 when unknown).
     ahead: u64
     hidden: bool
+    /// Position in the Completed list: the order the agents were marked completed in.
+    hidden_order: u64
     /// How many terminals other than fastcode's own are attached to the session right now.
     viewers: u64
     /// Whether this is the tmux session fastcode itself runs in.
@@ -452,7 +454,7 @@ pub fn build_agents(root: str, own_pid: u64, self_session: str, worktrees: [Work
             created: p.created, pane: p.pane.clone(), window: p.window.clone(), pid: p.pid, tool,
             status: if p.dead { "exited" } else { "waiting" }, busy: false, activity: p.activity, last: "", path: p.path.clone(),
             worktree: w.path.clone(), main_checkout: wi == 0, branch: w.branch.clone(), ahead: 0,
-            hidden: hidden.contains(key), viewers, is_self: !self_session.is_empty() && p.session == self_session,
+            hidden: hidden.contains(key), hidden_order: index_of(hidden, key), viewers, is_self: !self_session.is_empty() && p.session == self_session,
         })
     }
     out
@@ -480,18 +482,28 @@ pub fn apply_details(mut agents: Vec<Agent>, now: u64, text: str) {
     }
 }
 
-/// Orders cards: waiting for the user first, then working, then exited; newest output first.
+priv fn index_of(list: [str], key: str) -> u64 {
+    for i in 0..list.len() { if list[i] == key { return i } }
+    0
+}
+
+/// Orders cards so they stay put: by session creation time, oldest first (new agents are added
+/// at the bottom), then by pane. Status and output never reorder them.
 pub fn sort_agents(mut agents: Vec<Agent>) {
     agents.sort_by { a, b => agent_order(a, b) }
 }
 
-priv fn rank(s: str) -> u64 { match s { "waiting" => 0, "working" => 1, _ => 2 } }
+/// `%12` -> 12.
+priv fn pane_number(p: str) -> u64 {
+    if p.starts_with("%") { let v: view str = p[1..]; return std.num.parse_u64(v) ?? 0 }
+    0
+}
 
 priv fn agent_order(a: Agent, b: Agent) -> Ordering {
-    let ra = rank(a.status)
-    let rb = rank(b.status)
-    if ra != rb { return ra.cmp(rb) }
-    if a.activity != b.activity { return b.activity.cmp(a.activity) }
+    if a.created != b.created { return a.created.cmp(b.created) }
+    let pa = pane_number(a.pane)
+    let pb = pane_number(b.pane)
+    if pa != pb { return pa.cmp(pb) }
     a.key.cmp(b.key)
 }
 

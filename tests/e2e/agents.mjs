@@ -55,7 +55,8 @@ check("worktree and branch chips with commits ahead of main", (await chips("ag-o
 check("tool icons", (await card("ag-one").locator(".tl").getAttribute("title")) === "claude" && (await card("Docs writer").locator(".tl").getAttribute("title")) === "codex");
 check("a busy agent is working", await waitFor(async () => (await cardStatus("ag-one")) === "working"));
 check("a quiet agent at its prompt is waiting", await waitFor(async () => (await cardStatus("ag-main")) === "waiting"));
-check("waiting agents sort to the top", (await names())[0] !== "ag-one");
+check("cards are in session creation order", JSON.stringify(await names()) === JSON.stringify(["ag-main", "ag-one", "Docs writer"]), await names());
+const order0 = JSON.stringify(await names());
 check("the card shows the pane's last line", (await card("ag-main").locator(".last").textContent()).includes("cwd "), await card("ag-main").locator(".last").textContent());
 
 /* the live terminal */
@@ -80,6 +81,7 @@ await page.keyboard.type("work 3"); await page.keyboard.press("Enter");
 check("keystrokes reach the agent", await waitFor(async () => tm("capture-pane", "-p", "-t", "ag-main").includes("Working"), 5000));
 check("status turns to working", await waitFor(async () => (await cardStatus("ag-main")) === "working", 6000));
 check("…and back to waiting when it is done", await waitFor(async () => (await cardStatus("ag-main")) === "waiting", 12000));
+check("the order did not change with the status", JSON.stringify(await names()) === order0, await names());
 check("the terminal shows the agent's answer", (await screen()).includes("finished the task: work 3"));
 check("the card's last line follows", (await card("ag-main").locator(".last").textContent()).includes("Shall I continue"), await card("ag-main").locator(".last").textContent());
 

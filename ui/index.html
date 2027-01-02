@@ -3145,7 +3145,10 @@ function agStIcon(st) { return st === "working" ? '<span class="ag-spin"></span>
 function agAll() { return AG.list ? AG.list.agents : []; }
 function agFind(pane) { return agAll().find(a => a.pane === pane) || AG.gone.get(pane); }
 // cards: live agents that are not marked completed, then agents that went away this session
-function agCards() { return [...agAll().filter(a => !a.hidden), ...AG.gone.values()]; }
+// Pinned order (as the server sends it): by session creation time, then pane; exited cards keep
+// their place. Status and output never move a card.
+const agPaneNum = a => +String(a.pane).replace("%", "") || 0;
+function agCards() { return [...agAll().filter(a => !a.hidden), ...AG.gone.values()].sort((a, b) => a.created - b.created || agPaneNum(a) - agPaneNum(b)); }
 function agWorktree(a) {
   if (a.main_checkout) return { chip: "project root", path: a.worktree };
   return { chip: "⎇ " + baseOf(a.worktree), path: a.worktree };
@@ -3187,7 +3190,7 @@ function agDraw() {
   const list = agCards(), now = agNow(), j = AG.list;
   if (AG.sel && !agFind(AG.sel)) AG.sel = "";
   if (!AG.sel && list.length) AG.sel = list[0].pane;
-  const working = list.filter(a => a.status === "working").length, waiting = list.filter(a => a.status === "waiting").length, hidden = agAll().filter(a => a.hidden);
+  const working = list.filter(a => a.status === "working").length, waiting = list.filter(a => a.status === "waiting").length, hidden = agAll().filter(a => a.hidden).sort((a, b) => a.hidden_order - b.hidden_order);
   $("#agents-proj").innerHTML = `<b>${esc(j ? j.project : baseOf(S.root))}</b> · ${esc(S.root)} · ${working} working · ${waiting} waiting · ${hidden.length} completed`;
   $("#ag-scope").textContent = j ? `this folder${j.worktrees ? ` + ${j.worktrees} worktree${j.worktrees > 1 ? "s" : ""}` : ""}` : "";
   $("#ag-cards").innerHTML = list.map(a => {

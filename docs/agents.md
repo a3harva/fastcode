@@ -46,8 +46,10 @@ worktree.
 The card also shows the status's age, the tool, the **last meaningful line** (the screen above
 the agent's input box and status rows, skipping rules, box edges, spinners and prompts), and
 chips for the worktree (`project root` for the main checkout) and the branch with the number of
-commits ahead of `main` (or `master`). Waiting agents sort first, then working ones, newest
-output first. The button's badge counts waiting agents (amber) or, if none, working ones.
+commits ahead of `main` (or `master`). Cards are pinned: they are ordered by session creation
+time (`#{session_created}`, then pane), oldest first, so new agents are added at the bottom and
+nothing moves when a status or the output changes; an exited card keeps its place. The Completed
+list is in the order the agents were marked completed. The button's badge counts waiting agents (amber) or, if none, working ones.
 
 ## The terminal
 
