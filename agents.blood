@@ -307,10 +307,27 @@ priv fn has_braille(s: str) -> bool {
     false
 }
 
-/// A line that says the agent is busy: pi's `⠴ Working`, Claude's and Codex's `esc to interrupt`.
+/// Claude Code's spinner row: a glyph, one word and an ellipsis (`✻ Thundering…`,
+/// `· Thinking… (9s · ↓ 675 tokens)`).
+priv fn is_claude_spinner(line: str) -> bool {
+    let t = line.trim()
+    let glyphs = ["✻ ", "✽ ", "✶ ", "✳ ", "✢ ", "· ", "* "]
+    for g in glyphs {
+        if t.starts_with(g) {
+            let rest: view str = t[g.len()..]
+            let dots = rest.find("…") ?? return false
+            let word: view str = rest[0..dots]
+            return dots > 0 && !word.contains(" ")
+        }
+    }
+    false
+}
+
+/// A line that says the agent is busy: pi's `⠴ Working`, Claude's spinner row, and Claude's and
+/// Codex's `esc to interrupt`.
 pub fn is_busy_line(line: str) -> bool {
     let low = std.text.ascii_lower_str(line)
-    if low.contains("esc to interrupt") { return true }
+    if low.contains("esc to interrupt") || is_claude_spinner(line) { return true }
     line.contains("Working") && (has_braille(line) || line.contains("─") || line.contains("Working..") || line.contains("Working…"))
 }
 
@@ -348,14 +365,15 @@ pub fn last_line(screen: str) -> str {
     let lines = tail_lines(screen, 40)
     let n = lines.len()
     // The bottom block (input box, spinner, notices, status rows) is the cluster of chrome lines
-    // nearest the bottom: rules and box edges in the last 12 lines, at most 5 lines apart (so a
-    // short notice boxed between two rules, like pi's, belongs to it).
+    // nearest the bottom: rules and box edges in the last 12 lines and the bottom two thirds of
+    // the screen, at most 5 lines apart (so a short notice boxed between two rules, like pi's,
+    // belongs to it).
     let cut = n
     let i = n
     while i > 0 {
         i -= 1
         let chrome = is_chrome(lines[i]) || is_busy_line(lines[i])
-        if chrome && n - i <= 12 && (cut == n || cut - i <= 5) { cut = i }
+        if chrome && n - i <= 12 && i * 3 >= n && (cut == n || cut - i <= 5) { cut = i }
         if cut != n && cut - i > 5 { break }
         if cut == n && n - i > 12 { break }
     }

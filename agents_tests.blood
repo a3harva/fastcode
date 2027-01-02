@@ -136,6 +136,8 @@ test "status: busy markers, recent output, quiet" {
     assert agent_status(PI_WORKING, 0, true) == "exited"
     assert !is_busy_line("Working tree clean")
     assert is_busy_line("⠋ Working ──── 3s")
+    assert is_busy_line("✻ Thundering…") && is_busy_line("  · Thundering… (9s · ↓ 675 tokens)")
+    assert !is_busy_line("· a list item… with words") && !is_busy_line("* note")
 }
 
 test "last line skips the input box, spinners, prompts and rules" {
@@ -188,4 +190,9 @@ test "a short notice boxed in rules above the input box is not the last line" {
 test "last line ignores rules further up in the scrollback" {
     let screen = "fake agent\ncwd /x\n\n──────────\n> work 3\n\n\nfinished the task: work 3\n? Shall I continue? (y/n)\n\n──────────\n> \n"
     assert last_line(screen) == "? Shall I continue? (y/n)"
+}
+
+test "a short screen's top rule is not the input box" {
+    let trust = "\n────────────────────\n Trust this repository?\n\n /tmp/app\n\n Files here can run code without asking.\n\n ❯ No, exit\n   Yes, I trust this repository\n\n enter to confirm · esc to cancel\n"
+    assert last_line(trust) == "enter to confirm · esc to cancel"
 }
