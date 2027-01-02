@@ -48,9 +48,14 @@ this was measured.
   such as Claude Code and pi. Heavy output is sent in large batches and throttled to what the
   page has drawn, so Ctrl+C stays instant during a flood.
 - **CSV/TSV** open as an editable grid. Images, PDFs, audio and video open in a viewer.
+- **Themes and customisation** without rebuilding: built-in GitHub Dark, Tokyo Night,
+  Catppuccin Mocha and Paper, plus your own themes, fonts and CSS in `~/.config/fastcode`,
+  applied live. Ask an AI agent in fastcode's terminal ("add a Gruvbox theme", "make the
+  sidebar darker"); it finds the instructions with `fastcode guide`. See [Customising](#customising).
 
 ```
 fastcode [PATH] [--port N] [--no-open]
+fastcode guide | config | theme list|set|new|show|check|vars
 ```
 
 ## Saving
@@ -61,6 +66,36 @@ window, or close the page. The tab dot and the status bar show Edited, Saving…
 **Autosave** in the status bar to turn it off; then Ctrl+S saves, and the browser warns before
 closing with unsaved changes. If the file changed on disk meanwhile, nothing is overwritten: a
 banner offers Reload or Keep mine.
+
+## Customising
+
+fastcode reads themes and settings from a config folder, `$FASTCODE_CONFIG_DIR`, else
+`$XDG_CONFIG_HOME/fastcode`, else `~/.config/fastcode`. Nothing needs rebuilding, and open
+pages pick up changes within 2 seconds.
+
+| File | Purpose |
+|---|---|
+| `settings.json` | `{"theme": "gruvbox-dark", "fontFamily": "\"Fira Code\", monospace", "fontSize": 14}` |
+| `themes/<id>.json` | your themes: `name`, `type` (dark/light), `extends` (optional), `colors`, `terminal` |
+| `custom.css` | any other CSS, applied last |
+| `AGENTS.md` | instructions for AI agents, written by fastcode on start |
+
+```
+fastcode theme list                         # * marks the selected theme
+fastcode theme set catppuccin-mocha         # same as picking it with the palette button
+fastcode theme new gruvbox-dark --from github-dark   # a complete theme file to edit
+fastcode theme check                        # one line per problem; exit 1 if any
+fastcode theme vars                         # every colour, and what it paints
+```
+
+A theme can extend another and list only what changes:
+`{"name": "Darker", "extends": "github-dark", "colors": {"bg2": "#000000"}}`.
+
+**With an AI agent.** Ask Claude Code, pi, Codex or similar to "change fastcode's theme to
+Gruvbox" or "make the sidebar darker". The agent is pointed to the instructions from
+`fastcode --help`, `fastcode guide`, the `AGENTS.md` in the config folder, and the
+`FASTCODE_CONFIG_DIR`, `FASTCODE_GUIDE` and `FASTCODE_BIN` variables that fastcode's terminal
+sets. The full reference, with every colour, is [docs/customize.md](docs/customize.md).
 
 ## Keys
 
@@ -92,6 +127,8 @@ banner offers Reload or Keep mine.
 | File | Contents |
 |---|---|
 | `main.blood` | Command line, port, browser launch |
+| `customize.blood` | The config folder: settings, user themes (parsing, validation, `extends`), CSS for the page |
+| `customize_cli.blood` | `fastcode guide`, `fastcode config`, `fastcode theme ...` and the generated `AGENTS.md` |
 | `server.blood` | HTTP routes (`http` package), file access, session token |
 | `doc.blood` | Splits Markdown into top-level blocks with exact byte ranges (`md` package) |
 | `highlight.blood` | Per-line highlighting into px0's token classes (`syntax` package) |
@@ -145,6 +182,7 @@ tests/e2e/run.sh      # browser tests (Node + headless Chromium)
 tests/e2e/lsp-run.sh [ty|basedpyright-langserver|pyright-langserver]
                       # Python language feature tests (also needs uv, the server, ruff)
 tests/e2e/term-run.sh # terminal tests: vim, less, top, tmux, python, claude, pi when installed
+tests/e2e/customize-run.sh  # user themes, settings and live reload from a temporary config folder
 (cd web && npm install)   # only to change the editor bundle
 ```
 
